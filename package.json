@@ -1,0 +1,79 @@
+{
+  "name": "bb-plugin-gemini-usage",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "Oleg Shabashov",
+  "description": "Track 5-hour rolling windows, daily and 7-day request limits, reset timers, and token totals for Gemini and Antigravity from local session transcripts.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/o-shabashov/bb-plugin-gemini-usage.git"
+  },
+  "homepage": "https://github.com/o-shabashov/bb-plugin-gemini-usage#readme",
+  "bugs": {
+    "url": "https://github.com/o-shabashov/bb-plugin-gemini-usage/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "antigravity",
+    "quota",
+    "limits",
+    "rolling-window",
+    "tokens",
+    "transcript"
+  ],
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Gemini Usage",
+    "description": "Track 5-hour, daily, and 7-day Gemini and Antigravity request windows, reset timers, and token totals from local transcripts.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit"
+  },
+  "bbMarketplace": {
+    "category": "token-usage-and-limits"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@pierre/diffs": "~1.7.2",
+    "@radix-ui/react-alert-dialog": "^1.2.2",
+    "@radix-ui/react-context-menu": "^2.4.2",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "@radix-ui/react-dropdown-menu": "^2.2.2",
+    "@radix-ui/react-hover-card": "^1.2.2",
+    "@radix-ui/react-menubar": "^1.2.2",
+    "@radix-ui/react-navigation-menu": "^1.4.2",
+    "@radix-ui/react-popover": "^1.3.2",
+    "@radix-ui/react-select": "^2.4.2",
+    "@radix-ui/react-tooltip": "^1.4.2",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.0.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.3",
+    "typescript": "^5.7.0",
+    "vaul": "^1.1.2"
+  }
+}
