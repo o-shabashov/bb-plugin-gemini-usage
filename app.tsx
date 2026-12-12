@@ -14,41 +14,48 @@ import { cn } from "@/lib/utils";
 
 const ACCENT_COLORS: Record<
   TierSnapshot["accent"],
-  { dot: string; bar: string; ring: string }
+  { dot: string; bar: string; darkBar: string; ring: string }
 > = {
   blue: {
     dot: "#38bdf8",
     bar: "linear-gradient(90deg, #007acc 0%, #38bdf8 100%)",
+    darkBar: "#0369a1",
     ring: "#38bdf8",
   },
   cyan: {
     dot: "#2dd4bf",
     bar: "linear-gradient(90deg, #14b8a6 0%, #38bdf8 100%)",
+    darkBar: "#0f766e",
     ring: "#2dd4bf",
   },
   teal: {
     dot: "#34d399",
     bar: "linear-gradient(90deg, #10b981 0%, #2dd4bf 100%)",
+    darkBar: "#047857",
     ring: "#34d399",
   },
   indigo: {
     dot: "#818cf8",
     bar: "linear-gradient(90deg, #6366f1 0%, #a855f7 100%)",
+    darkBar: "#4338ca",
     ring: "#818cf8",
   },
   sky: {
     dot: "#60a5fa",
     bar: "linear-gradient(90deg, #0284c7 0%, #60a5fa 100%)",
+    darkBar: "#1d4ed8",
     ring: "#60a5fa",
   },
   amber: {
     dot: "#e8975f",
     bar: "linear-gradient(90deg, #d97706 0%, #e8975f 100%)",
+    darkBar: "#9a4f1f",
     ring: "#e8975f",
   },
   violet: {
     dot: "#a78bfa",
     bar: "linear-gradient(90deg, #007acc 0%, #8b5cf6 100%)",
+    darkBar: "#6d28d9",
     ring: "#a78bfa",
   },
 };
@@ -57,6 +64,12 @@ function barBackground(percent: number, accent: TierSnapshot["accent"]): string 
   if (percent >= 90) return "linear-gradient(90deg, #dc2626 0%, #f97316 100%)";
   if (percent >= 75) return "linear-gradient(90deg, #d97706 0%, #eab308 100%)";
   return ACCENT_COLORS[accent].bar;
+}
+
+function darkBarBackground(percent: number, accent: TierSnapshot["accent"]): string {
+  if (percent >= 90) return "#991b1b";
+  if (percent >= 75) return "#a16207";
+  return ACCENT_COLORS[accent].darkBar;
 }
 
 function ringStrokeColor(percent: number, fallback: string): string {
@@ -731,7 +744,7 @@ function UsageOverlayManager() {
             <button
               type="button"
               onClick={() => toggleHud("sidebar")}
-              title="Недельные лимиты (7 дней) - клик открывает подробности"
+              title="Лимиты 7д (верх) и 5ч (низ) - клик открывает подробности"
               className={cn(
                 "flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
                 hud.open
@@ -739,14 +752,17 @@ function UsageOverlayManager() {
                   : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
               )}
             >
-              <div className="min-w-0 flex-1 space-y-1">
+              <div className="min-w-0 flex-1 space-y-1.5">
                 {sidebarTiers.map((t) => {
                   const p = Math.min(100, Math.round(t.weeklyPercent));
-                  const widthPct =
+                  const weeklyWidthPct =
                     t.weeklyUsed > 0 ? Math.max(4, Math.min(100, t.weeklyPercent)) : 0;
+                  const fiveHourWidthPct =
+                    t.fiveHourUsed > 0 ? Math.max(4, Math.min(100, t.fiveHourPercent)) : 0;
                   return (
                     <div
                       key={t.id}
+                      title={`${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${p}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`}
                       className="flex items-center gap-1.5 text-[10.5px] leading-none"
                     >
                       <span
@@ -756,16 +772,29 @@ function UsageOverlayManager() {
                       <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
                         {shortTierLabel(t)}
                       </span>
-                      <div className="h-1 flex-1 overflow-hidden rounded-full bg-border/70">
-                        {widthPct > 0 ? (
-                          <div
-                            className="h-full rounded-full transition-[width] duration-300 ease-out"
-                            style={{
-                              width: `${widthPct}%`,
-                              background: barBackground(t.weeklyPercent, t.accent),
-                            }}
-                          />
-                        ) : null}
+                      <div className="flex flex-1 flex-col gap-[2px]">
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-border/70">
+                          {weeklyWidthPct > 0 ? (
+                            <div
+                              className="h-full rounded-full transition-[width] duration-300 ease-out"
+                              style={{
+                                width: `${weeklyWidthPct}%`,
+                                background: barBackground(t.weeklyPercent, t.accent),
+                              }}
+                            />
+                          ) : null}
+                        </div>
+                        <div className="h-[3px] w-full overflow-hidden rounded-full bg-border/40">
+                          {fiveHourWidthPct > 0 ? (
+                            <div
+                              className="h-full rounded-full transition-[width] duration-300 ease-out"
+                              style={{
+                                width: `${fiveHourWidthPct}%`,
+                                background: darkBarBackground(t.fiveHourPercent, t.accent),
+                              }}
+                            />
+                          ) : null}
+                        </div>
                       </div>
                       <span
                         className={cn(
