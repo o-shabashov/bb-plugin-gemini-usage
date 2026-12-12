@@ -635,7 +635,28 @@ function UsageOverlayManager() {
       const footerBody = document.querySelector<HTMLElement>(
         '[data-testid="sidebar-footer-body"]',
       );
-      if (!footerBody) {
+      if (footerBody) {
+        let dock = document.getElementById(SIDEBAR_DOCK_ID);
+        if (!dock) {
+          dock = document.createElement("div");
+          dock.id = SIDEBAR_DOCK_ID;
+          dock.setAttribute("data-bb-plugin", pluginId);
+          dock.setAttribute("data-bb-plugin-root", "");
+        }
+        dock.style.marginBottom = "4px";
+        dock.style.padding = "";
+        if (dock.parentElement !== footerBody || footerBody.firstElementChild !== dock) {
+          footerBody.prepend(dock);
+        }
+        setDockNode(dock);
+        return;
+      }
+
+      const footerEl = document.querySelector<HTMLElement>(
+        '[data-testid="app-sidebar-body"] > [data-sidebar="footer"]',
+      );
+      const sidebarBody = footerEl?.parentElement;
+      if (!footerEl || !sidebarBody) {
         setDockNode(null);
         return;
       }
@@ -645,10 +666,11 @@ function UsageOverlayManager() {
         dock.id = SIDEBAR_DOCK_ID;
         dock.setAttribute("data-bb-plugin", pluginId);
         dock.setAttribute("data-bb-plugin-root", "");
-        dock.style.marginBottom = "4px";
       }
-      if (dock.parentElement !== footerBody) {
-        footerBody.prepend(dock);
+      dock.style.marginBottom = "0";
+      dock.style.padding = "4px 8px 0";
+      if (dock.parentElement !== sidebarBody || dock.nextElementSibling !== footerEl) {
+        sidebarBody.insertBefore(dock, footerEl);
       }
       setDockNode(dock);
     };
@@ -669,9 +691,9 @@ function UsageOverlayManager() {
 
     const updatePosition = () => {
       const dockEl = document.getElementById(SIDEBAR_DOCK_ID);
-      const footerEl = document.querySelector<HTMLElement>(
-        '[data-testid="sidebar-footer-body"]',
-      );
+      const footerEl =
+        document.querySelector<HTMLElement>('[data-testid="sidebar-footer-body"]') ??
+        document.querySelector<HTMLElement>('[data-sidebar="footer"]');
       const anchorEl =
         hud.anchor === "sidebar" ? (dockEl ?? footerEl) : null;
 
@@ -744,79 +766,68 @@ function UsageOverlayManager() {
             <button
               type="button"
               onClick={() => toggleHud("sidebar")}
-              title="Лимиты 7д (верх) и 5ч (низ) - клик открывает подробности"
+              title="Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
               className={cn(
-                "flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
+                "flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
                 hud.open
                   ? "border-primary/50 bg-sidebar-accent text-sidebar-foreground"
                   : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
               )}
             >
-              <div className="min-w-0 flex-1 space-y-1.5">
-                {sidebarTiers.map((t) => {
-                  const p = Math.min(100, Math.round(t.weeklyPercent));
-                  const weeklyWidthPct =
-                    t.weeklyUsed > 0 ? Math.max(4, Math.min(100, t.weeklyPercent)) : 0;
-                  const fiveHourWidthPct =
-                    t.fiveHourUsed > 0 ? Math.max(4, Math.min(100, t.fiveHourPercent)) : 0;
-                  return (
-                    <div
-                      key={t.id}
-                      title={`${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${p}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`}
-                      className="flex items-center gap-1.5 text-[10.5px] leading-none"
-                    >
-                      <span
-                        className="size-1.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
-                      />
-                      <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
-                        {shortTierLabel(t)}
-                      </span>
-                      <div className="flex flex-1 flex-col gap-[2px]">
-                        <div className="h-1 w-full overflow-hidden rounded-full bg-border/70">
-                          {weeklyWidthPct > 0 ? (
-                            <div
-                              className="h-full rounded-full transition-[width] duration-300 ease-out"
-                              style={{
-                                width: `${weeklyWidthPct}%`,
-                                background: barBackground(t.weeklyPercent, t.accent),
-                              }}
-                            />
-                          ) : null}
-                        </div>
-                        <div className="h-[3px] w-full overflow-hidden rounded-full bg-border/40">
-                          {fiveHourWidthPct > 0 ? (
-                            <div
-                              className="h-full rounded-full transition-[width] duration-300 ease-out"
-                              style={{
-                                width: `${fiveHourWidthPct}%`,
-                                background: darkBarBackground(t.fiveHourPercent, t.accent),
-                              }}
-                            />
-                          ) : null}
-                        </div>
-                      </div>
-                      <span
-                        className={cn(
-                          "w-8 shrink-0 text-right font-mono font-semibold tabular-nums",
-                          p >= 90
-                            ? "text-destructive"
-                            : p >= 75
-                              ? "text-warning"
-                              : "text-sidebar-foreground",
-                        )}
-                      >
-                        {p}%
-                      </span>
+              {sidebarTiers.map((t) => {
+                const p = Math.min(100, Math.round(t.weeklyPercent));
+                const weeklyWidthPct =
+                  t.weeklyUsed > 0 ? Math.max(4, Math.min(100, t.weeklyPercent)) : 0;
+                const fiveHourWidthPct =
+                  t.fiveHourUsed > 0 ? Math.max(4, Math.min(100, t.fiveHourPercent)) : 0;
+                return (
+                  <div
+                    key={t.id}
+                    title={`${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${p}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`}
+                    className="flex w-full items-center gap-1.5 text-[10.5px] leading-none"
+                  >
+                    <span
+                      className="size-1.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
+                    />
+                    <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
+                      {shortTierLabel(t)}
+                    </span>
+                    <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-border/70">
+                      {fiveHourWidthPct > 0 ? (
+                        <div
+                          className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                          style={{
+                            width: `${fiveHourWidthPct}%`,
+                            background: darkBarBackground(t.fiveHourPercent, t.accent),
+                          }}
+                        />
+                      ) : null}
+                      {weeklyWidthPct > 0 ? (
+                        <div
+                          className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                          style={{
+                            width: `${weeklyWidthPct}%`,
+                            background: barBackground(t.weeklyPercent, t.accent),
+                          }}
+                        />
+                      ) : null}
                     </div>
-                  );
-                })}
-              </div>
-
-              <Icon
-                name={hud.open ? "ChevronDown" : "ChevronUp"}
-                className="size-3 shrink-0 text-muted-foreground"
-              />
+                    <span
+                      className={cn(
+                        "w-8 shrink-0 text-right font-mono font-semibold tabular-nums",
+                        p >= 90
+                          ? "text-destructive"
+                          : p >= 75
+                            ? "text-warning"
+                            : "text-sidebar-foreground",
+                      )}
+                    >
+                      {p}%
+                    </span>
+                  </div>
+                );
+              })}
             </button>,
             dockNode,
           )
