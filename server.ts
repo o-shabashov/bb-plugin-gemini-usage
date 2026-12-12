@@ -1,6 +1,18 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import {
+  defineRpcContract,
+  type BbPluginApi,
+  type PluginTurnFailedEvent,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { collectLocalGeminiUsage } from "./collector.ts";
+import {
+  applyQuotaExhaustionToTiers,
+  classifyModelTier,
+  classifyQuotaWindow,
+  collectLocalGeminiUsage,
+  parseQuotaExhaustionNotice,
+  type ModelTierId,
+  type QuotaExhaustionEvent,
+} from "./collector.ts";
 import {
   DEFAULT_TIER_LIMITS,
   hostContract,
@@ -16,8 +28,16 @@ export type { HostUsageReport, TierSnapshot };
 
 const CACHE_TTL_MS = 15_000;
 const HOST_RPC_TIMEOUT_MS = 8_000;
+const UNKNOWN_QUOTA_COOLDOWN_MS = 30 * 60_000;
+const GLOBAL_HOST_KEY = "*";
+const KV_QUOTA_BLOCKS_KEY = "quota-blocks";
 
 const GEMINI_TIER_IDS = new Set(["carbon", "neon", "hydrogen", "argon", "flash"]);
+const TRACKED_PROVIDERS = new Set(["antigravity-plus", "acp-antigravity"]);
+
+interface PersistedQuotaBlock extends QuotaExhaustionEvent {
+  hostKey: string;
+}
 
 const baseUsageFields = {
   plan: z
@@ -94,19 +114,77 @@ const providerUsageSourceContract = defineRpcContract({
 });
 
 function maxTierExhaustion(tier: TierSnapshot): number {
+  if (tier.fiveHourExhausted || tier.weeklyExhausted) return 100;
   return Math.min(
     100,
     Math.round(Math.max(tier.fiveHourPercent, tier.weeklyPercent)),
   );
 }
 
+function isQuotaFailure(event: PluginTurnFailedEvent): boolean {
+  const info = event.errorInfo;
+  if (
+    info &&
+    (info.category === "rate-limit" ||
+      info.httpStatusCode === 429 ||
+      info.providerCode === "quota_reached")
+  ) {
+    return true;
+  }
+  return event.rateLimits?.status === "blocked";
+}
+
+function extractRateLimitFailureWindow(
+  event: PluginTurnFailedEvent,
+  nowMs: number,
+): { resetsAtMs: number; window: "five-hour" | "weekly" } {
+  const windows = event.rateLimits?.windows ?? [];
+  const blocked = windows.filter((w) => w.status === "blocked");
+  const active = blocked.length > 0 ? blocked : windows;
+  const resetCandidates = active.flatMap((w) =>
+    typeof w.resetsAtMs === "number" && Number.isFinite(w.resetsAtMs) && w.resetsAtMs > nowMs
+      ? [Math.round(w.resetsAtMs)]
+      : [],
+  );
+  const resetsAtMs =
+    resetCandidates.length > 0
+      ? Math.max(...resetCandidates)
+      : nowMs + UNKNOWN_QUOTA_COOLDOWN_MS;
+  const durationMs = Math.max(0, resetsAtMs - nowMs);
+  const hintParts: string[] = [];
+  if (event.rateLimits?.reachedReason) hintParts.push(event.rateLimits.reachedReason);
+  for (const w of active) {
+    if (w.label) hintParts.push(w.label);
+    if (w.providerKey) hintParts.push(w.providerKey);
+  }
+  return {
+    resetsAtMs,
+    window: classifyQuotaWindow(hintParts.join(" "), durationMs),
+  };
+}
+
 function summarizeReport(
   hostId: string,
   hostName: string,
   raw: { observedAt: number; scannedFiles: number; tiers: TierSnapshot[] },
+  extraEvents: readonly QuotaExhaustionEvent[],
 ): HostUsageReport {
-  const geminiTiers = raw.tiers.filter((t) => GEMINI_TIER_IDS.has(t.id));
-  const agyTier = raw.tiers.find((t) => t.id === "antigravity");
+  const lastSuccessByTier = new Map<ModelTierId, number>();
+  for (const t of raw.tiers) {
+    if (t.id === "antigravity" || !t.lastActiveAt) continue;
+    const ms = Date.parse(t.lastActiveAt);
+    if (Number.isFinite(ms) && ms > 0) {
+      lastSuccessByTier.set(t.id, ms);
+    }
+  }
+
+  const tiers =
+    extraEvents.length > 0
+      ? applyQuotaExhaustionToTiers(raw.tiers, extraEvents, raw.observedAt, lastSuccessByTier)
+      : raw.tiers;
+
+  const geminiTiers = tiers.filter((t) => GEMINI_TIER_IDS.has(t.id));
+  const agyTier = tiers.find((t) => t.id === "antigravity");
 
   let geminiMax = 0;
   let primaryResetAt: string | null = null;
@@ -114,14 +192,22 @@ function summarizeReport(
     const m = maxTierExhaustion(tier);
     if (m >= geminiMax) {
       geminiMax = m;
-      if (tier.fiveHourResetsAt) primaryResetAt = tier.fiveHourResetsAt;
+      const tierReset =
+        tier.weeklyExhausted && tier.weeklyResetsAt
+          ? tier.weeklyResetsAt
+          : tier.fiveHourResetsAt;
+      if (tierReset) primaryResetAt = tierReset;
     }
   }
   if (!primaryResetAt && agyTier?.fiveHourResetsAt) {
     primaryResetAt = agyTier.fiveHourResetsAt;
   }
 
-  const agyMax = agyTier ? maxTierExhaustion(agyTier) : geminiMax;
+  let peakAcrossAll = agyTier ? maxTierExhaustion(agyTier) : geminiMax;
+  for (const tier of tiers) {
+    const m = maxTierExhaustion(tier);
+    if (m > peakAcrossAll) peakAcrossAll = m;
+  }
 
   return {
     hostId,
@@ -129,9 +215,9 @@ function summarizeReport(
     observedAt: raw.observedAt,
     scannedFiles: raw.scannedFiles,
     geminiMaxPercent: geminiMax,
-    agyMaxPercent: agyMax,
+    agyMaxPercent: peakAcrossAll,
     primaryResetAt,
-    tiers: raw.tiers,
+    tiers,
   };
 }
 
@@ -139,6 +225,22 @@ function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(0)}k`;
   return String(Math.round(n));
+}
+
+function formatResetCountdown(iso: string | null, nowMs: number): string {
+  if (!iso) return "?";
+  const target = Date.parse(iso);
+  if (!Number.isFinite(target)) return iso;
+  const diff = target - nowMs;
+  if (diff <= 0) return "сейчас";
+  const totalMin = Math.ceil(diff / 60_000);
+  if (totalMin < 60) return `${totalMin}м`;
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hrs < 24) return mins === 0 ? `${hrs}ч` : `${hrs}ч ${mins}м`;
+  const days = Math.floor(hrs / 24);
+  const remHrs = hrs % 24;
+  return remHrs === 0 ? `${days}д` : `${days}д ${remHrs}ч`;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -155,13 +257,15 @@ export default async function plugin(bb: BbPluginApi) {
     showThreadHeader: {
       type: "boolean",
       label: "Кнопка лимитов в шапке чата",
-      description: "Показывать компактную кнопку с процентом расхода в верхней панели открытого треда.",
+      description:
+        "Показывать компактную кнопку с процентом расхода в верхней панели открытого треда.",
       default: true,
     },
     showZeroTiers: {
       type: "boolean",
       label: "Показывать модели без активности",
-      description: "Отображать в карточке модели, у которых 0 запросов за последние 7 дней.",
+      description:
+        "Отображать в карточке модели, у которых 0 запросов за последние 7 дней.",
       default: false,
     },
     carbon5h: {
@@ -217,6 +321,122 @@ export default async function plugin(bb: BbPluginApi) {
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
   const cache = new Map<string, HostUsageReport>();
 
+  let quotaBlocks: PersistedQuotaBlock[] = [];
+  const storedBlocks =
+    (await bb.storage.kv.get<PersistedQuotaBlock[]>(KV_QUOTA_BLOCKS_KEY)) ?? [];
+  const startupNow = Date.now();
+  for (const item of storedBlocks) {
+    if (
+      item &&
+      typeof item.resetsAtMs === "number" &&
+      item.resetsAtMs > startupNow &&
+      Array.isArray(item.tiers) &&
+      item.tiers.length > 0
+    ) {
+      quotaBlocks.push(item);
+    }
+  }
+
+  async function persistQuotaBlocks(): Promise<void> {
+    const now = Date.now();
+    quotaBlocks = quotaBlocks.filter((b) => b.resetsAtMs > now);
+    await bb.storage.kv.set(KV_QUOTA_BLOCKS_KEY, quotaBlocks);
+  }
+
+  async function recordQuotaBlock(block: PersistedQuotaBlock): Promise<void> {
+    const now = Date.now();
+    quotaBlocks = quotaBlocks.filter((b) => {
+      if (b.resetsAtMs <= now) return false;
+      const sameTarget =
+        b.hostKey === block.hostKey &&
+        b.window === block.window &&
+        b.tiers.length === block.tiers.length &&
+        b.tiers.every((t) => block.tiers.includes(t));
+      return !sameTarget;
+    });
+    quotaBlocks.push(block);
+    await persistQuotaBlocks();
+  }
+
+  async function clearQuotaBlocksOnSuccess(
+    hostId: string | null,
+    tier: ModelTierId,
+    nowMs: number,
+  ): Promise<boolean> {
+    const before = quotaBlocks.length;
+    quotaBlocks = quotaBlocks.filter((b) => {
+      if (b.resetsAtMs <= nowMs) return false;
+      const hostMatches =
+        b.hostKey === GLOBAL_HOST_KEY || !hostId || b.hostKey === hostId;
+      if (!hostMatches || !b.tiers.includes(tier)) return true;
+      if (nowMs <= b.exhaustedAtMs + 60_000) return true;
+      return false;
+    });
+    if (quotaBlocks.length !== before) {
+      await persistQuotaBlocks();
+      return true;
+    }
+    return false;
+  }
+
+  function blocksForHost(hostId: string, nowMs: number): QuotaExhaustionEvent[] {
+    return quotaBlocks.filter(
+      (b) =>
+        b.resetsAtMs > nowMs &&
+        (b.hostKey === GLOBAL_HOST_KEY || b.hostKey === hostId),
+    );
+  }
+
+  async function inspectThreadExecution(
+    threadId: string,
+    requestId?: string | null,
+  ): Promise<{ providerId: string | null; model: string | null; hostId: string | null }> {
+    let providerId: string | null = null;
+    let model: string | null = null;
+    let hostId: string | null = null;
+
+    try {
+      const detail: any = await bb.sdk.threads.get({
+        threadId,
+        include: "environment",
+      });
+      const thread = detail?.thread ?? detail;
+      if (thread) {
+        if (typeof thread.providerId === "string") providerId = thread.providerId;
+        if (typeof thread.model === "string") model = thread.model;
+      }
+      const envHostId = detail?.environment?.hostId;
+      if (typeof envHostId === "string" && envHostId.length > 0) {
+        hostId = envHostId;
+      }
+    } catch {
+      // Fall through.
+    }
+
+    try {
+      const events = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["client/turn/requested"],
+        order: "desc",
+        limit: 10,
+      });
+      const typedEvents = events as Array<{ data?: any }>;
+      const matched =
+        (requestId
+          ? typedEvents.find((ev) => ev?.data?.requestId === requestId)
+          : undefined) ?? typedEvents[0];
+      const exec = matched?.data?.execution;
+      if (exec && typeof exec === "object") {
+        if (typeof exec.providerId === "string") providerId = exec.providerId;
+        if (typeof exec.model === "string") model = exec.model;
+      }
+    } catch {
+      // Keep thread fallback values.
+    }
+
+    return { providerId, model, hostId };
+  }
+
   async function currentLimits(): Promise<TierLimitsConfig> {
     const vals = await settings.get();
     return {
@@ -243,19 +463,20 @@ export default async function plugin(bb: BbPluginApi) {
       return cached;
     }
     const limits = await currentLimits();
+    const extraEvents = blocksForHost(hostId, Date.now());
     try {
       const raw = await hostClient.call(
         "collectUsage",
         { limits },
         { hostId, signal: AbortSignal.timeout(HOST_RPC_TIMEOUT_MS) },
       );
-      const report = summarizeReport(hostId, hostName, raw);
+      const report = summarizeReport(hostId, hostName, raw, extraEvents);
       cache.set(hostId, report);
       return report;
     } catch (error) {
       if (isPrimaryLocal) {
-        const raw = collectLocalGeminiUsage({ limits });
-        const report = summarizeReport(hostId, hostName, raw);
+        const raw = collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents });
+        const report = summarizeReport(hostId, hostName, raw, extraEvents);
         cache.set(hostId, report);
         return report;
       }
@@ -280,7 +501,13 @@ export default async function plugin(bb: BbPluginApi) {
     const primaryId = sysConfig?.primaryHostId ?? rawHosts[0]?.id ?? "local";
     if (rawHosts.length === 0) {
       const limits = await currentLimits();
-      const localReport = summarizeReport("local", "Локальный мак", collectLocalGeminiUsage({ limits }));
+      const extraEvents = blocksForHost("local", Date.now());
+      const localReport = summarizeReport(
+        "local",
+        "Локальный мак",
+        collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents }),
+        extraEvents,
+      );
       cache.set("local", localReport);
       return { hosts: [localReport], selectedHostId: "local" };
     }
@@ -317,6 +544,56 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.failed", () => {
     invalidateAndBroadcast();
+  });
+
+  bb.events.on("turn.failed", async (event) => {
+    if (isQuotaFailure(event)) {
+      const info = await inspectThreadExecution(event.threadId, event.requestId);
+      if (info.providerId && TRACKED_PROVIDERS.has(info.providerId) && info.model) {
+        const now = Date.now();
+        const tier = classifyModelTier(info.model);
+        const { resetsAtMs, window } = extractRateLimitFailureWindow(event, now);
+        await recordQuotaBlock({
+          hostKey: info.hostId ?? GLOBAL_HOST_KEY,
+          exhaustedAtMs: now,
+          resetsAtMs,
+          window,
+          tiers: [tier],
+        });
+      }
+    }
+    invalidateAndBroadcast();
+  });
+
+  bb.events.on("experimental_thread.settled", async (event) => {
+    if (event.outcome !== "completed") return;
+    const now = Date.now();
+    const info = await inspectThreadExecution(event.thread.id, null);
+    if (!info.providerId || !TRACKED_PROVIDERS.has(info.providerId)) return;
+
+    const inlineQuota = parseQuotaExhaustionNotice(
+      event.lastAssistantText,
+      now,
+      info.model,
+      { requireInlineWarning: true },
+    );
+    if (inlineQuota) {
+      await recordQuotaBlock({
+        ...inlineQuota,
+        hostKey: info.hostId ?? GLOBAL_HOST_KEY,
+      });
+      invalidateAndBroadcast();
+      return;
+    }
+
+    if (info.model) {
+      const cleared = await clearQuotaBlocksOnSuccess(
+        info.hostId,
+        classifyModelTier(info.model),
+        now,
+      );
+      if (cleared) invalidateAndBroadcast();
+    }
   });
 
   bb.background.schedule("refresh-tick", "* * * * *", () => {
@@ -371,17 +648,27 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const report = await collectForHost(host.id, host.name, refresh, isPrimary);
           const activeModelTiers = report.tiers.filter(
-            (t) => t.id !== "antigravity" && (t.weeklyUsed > 0 || t.id === "carbon" || t.id === "neon"),
+            (t) =>
+              t.id !== "antigravity" &&
+              (t.weeklyUsed > 0 ||
+                t.fiveHourExhausted ||
+                t.weeklyExhausted ||
+                t.id === "carbon" ||
+                t.id === "neon"),
           );
           const agyTier = report.tiers.find((t) => t.id === "antigravity");
           const windows = [];
           for (const tier of activeModelTiers) {
-            const shortName = tier.title.replace(/^Gemini 4 /, "Gemini ").replace(/^Claude Opus$/, "Claude");
+            const shortName = tier.title
+              .replace(/^Gemini 4 /, "Gemini ")
+              .replace(/^Claude Opus$/, "Claude");
             windows.push({
               kind: "custom" as const,
               id: `${tier.id}:5h`,
               label: `${shortName} 5h`,
-              usedPercent: Math.min(100, Math.round(tier.fiveHourPercent)),
+              usedPercent: tier.fiveHourExhausted
+                ? 100
+                : Math.min(100, Math.round(tier.fiveHourPercent)),
               resetsAt: tier.fiveHourResetsAt,
               model: tier.id,
               cost: null,
@@ -390,7 +677,9 @@ export default async function plugin(bb: BbPluginApi) {
               kind: "custom" as const,
               id: `${tier.id}:7d`,
               label: `${shortName} 7d`,
-              usedPercent: Math.min(100, Math.round(tier.weeklyPercent)),
+              usedPercent: tier.weeklyExhausted
+                ? 100
+                : Math.min(100, Math.round(tier.weeklyPercent)),
               resetsAt: tier.weeklyResetsAt,
               model: tier.id,
               cost: null,
@@ -466,15 +755,28 @@ export default async function plugin(bb: BbPluginApi) {
       if (json) {
         return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
       }
+      const now = Date.now();
       const lines: string[] = [];
       for (const report of result.hosts) {
         lines.push(
           `${report.hostName} (${report.scannedFiles} сессий за 7д): Gemini пик ${report.geminiMaxPercent}%, всего ${report.agyMaxPercent}%`,
         );
         for (const t of report.tiers) {
-          if (t.weeklyUsed === 0 && t.id !== "antigravity") continue;
+          if (
+            t.weeklyUsed === 0 &&
+            !t.fiveHourExhausted &&
+            !t.weeklyExhausted &&
+            t.id !== "antigravity"
+          ) {
+            continue;
+          }
+          const exhaustedTag = t.weeklyExhausted
+            ? ` | лимит 7д исчерпан (сброс через ${formatResetCountdown(t.weeklyResetsAt, now)})`
+            : t.fiveHourExhausted
+              ? ` | лимит 5ч исчерпан (сброс через ${formatResetCountdown(t.fiveHourResetsAt, now)})`
+              : "";
           lines.push(
-            `  ${t.title.padEnd(18)} 5ч: ${String(t.fiveHourUsed).padStart(3)}/${t.fiveHourLimit} (${Math.round(t.fiveHourPercent)}%) | 7д: ${String(t.weeklyUsed).padStart(3)}/${t.weeklyLimit} (${Math.round(t.weeklyPercent)}%) | токены 7д: ${formatCompactTokens(t.tokens.weekly)}`,
+            `  ${t.title.padEnd(18)} 5ч: ${String(t.fiveHourUsed).padStart(3)}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%) | 7д: ${String(t.weeklyUsed).padStart(3)}/${t.weeklyLimit} (${Math.min(100, Math.round(t.weeklyPercent))}%) | токены 7д: ${formatCompactTokens(t.tokens.weekly)}${exhaustedTag}`,
           );
         }
       }

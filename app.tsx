@@ -320,6 +320,7 @@ function MetricBarRow({
   used,
   limit,
   percent,
+  exhausted = false,
   resetText,
   accent,
 }: {
@@ -327,11 +328,14 @@ function MetricBarRow({
   used: number;
   limit: number;
   percent: number;
+  exhausted?: boolean;
   resetText?: string | null;
   accent: TierSnapshot["accent"];
 }) {
-  const clamped = Math.min(100, Math.round(percent));
-  const widthPct = used > 0 ? Math.max(2.5, Math.min(100, percent)) : 0;
+  const effectivePercent = exhausted ? Math.max(100, percent) : percent;
+  const clamped = Math.min(100, Math.round(effectivePercent));
+  const widthPct =
+    effectivePercent > 0 ? Math.max(2.5, Math.min(100, effectivePercent)) : 0;
 
   return (
     <div className="space-y-1">
@@ -348,7 +352,7 @@ function MetricBarRow({
         </div>
         <div className="flex shrink-0 items-center gap-2.5 font-mono tabular-nums">
           <span className="whitespace-nowrap text-[10.5px] text-subtle-foreground">
-            {used} / {limit}
+            {exhausted && used < limit ? `${used} (лимит)` : `${used} / ${limit}`}
           </span>
           <span
             className={cn(
@@ -370,7 +374,7 @@ function MetricBarRow({
             className="h-full rounded-full transition-[width] duration-300 ease-out"
             style={{
               width: `${widthPct}%`,
-              background: barBackground(percent, accent),
+              background: barBackground(effectivePercent, accent),
             }}
           />
         ) : null}
@@ -387,6 +391,7 @@ function TierCard({
   nowMs: number;
 }) {
   const maxPct = Math.max(tier.fiveHourPercent, tier.weeklyPercent);
+  const isExhausted = tier.fiveHourExhausted || tier.weeklyExhausted;
   const reset5h = formatShortReset(tier.fiveHourResetsAt, nowMs);
   const reset7d = formatShortReset(tier.weeklyResetsAt, nowMs);
   const tokLabel = formatCompactTokens(tier.tokens.weekly);
@@ -397,14 +402,22 @@ function TierCard({
         <div className="flex min-w-0 items-center gap-2">
           <span
             className="size-2 shrink-0 rounded-full"
-            style={{ backgroundColor: ACCENT_COLORS[tier.accent].dot }}
+            style={{
+              backgroundColor: isExhausted
+                ? "#dc2626"
+                : ACCENT_COLORS[tier.accent].dot,
+            }}
           />
           <span className="whitespace-nowrap text-[12.5px] font-semibold text-foreground">
             {tier.title}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {maxPct >= 85 ? (
+          {isExhausted ? (
+            <span className="whitespace-nowrap rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-semibold text-destructive">
+              Лимит исчерпан
+            </span>
+          ) : maxPct >= 85 ? (
             <span className="whitespace-nowrap rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-semibold text-destructive">
               Почти лимит
             </span>
@@ -426,6 +439,7 @@ function TierCard({
           used={tier.fiveHourUsed}
           limit={tier.fiveHourLimit}
           percent={tier.fiveHourPercent}
+          exhausted={tier.fiveHourExhausted}
           resetText={reset5h}
           accent={tier.accent}
         />
@@ -434,6 +448,7 @@ function TierCard({
           used={tier.weeklyUsed}
           limit={tier.weeklyLimit}
           percent={tier.weeklyPercent}
+          exhausted={tier.weeklyExhausted}
           resetText={reset7d}
           accent={tier.accent}
         />
@@ -461,7 +476,14 @@ function GeminiUsageDashboard({
     return report.tiers.filter((t) => {
       if (t.id === "antigravity") return false;
       if (showZeroTiers) return true;
-      if (t.weeklyUsed > 0 || t.fiveHourUsed > 0) return true;
+      if (
+        t.weeklyUsed > 0 ||
+        t.fiveHourUsed > 0 ||
+        t.weeklyExhausted ||
+        t.fiveHourExhausted
+      ) {
+        return true;
+      }
       return t.id === "carbon" || t.id === "neon";
     });
   }, [report, showZeroTiers]);
@@ -592,7 +614,7 @@ const FLOATING_PORTAL_ID = "bb-gemini-usage-floating-portal";
 function UsageOverlayManager() {
   const pluginId = experimental_usePluginId();
   const { values: settings } = useSettings();
-  const { report } = useSharedUsage();
+  const { report, nowMs } = useSharedUsage();
   const hud = useHudOpen();
 
   const [dockNode, setDockNode] = useState<HTMLElement | null>(null);
@@ -775,20 +797,39 @@ function UsageOverlayManager() {
               )}
             >
               {sidebarTiers.map((t) => {
-                const p = Math.min(100, Math.round(t.weeklyPercent));
+                const isExhausted = t.weeklyExhausted || t.fiveHourExhausted;
+                const p = isExhausted
+                  ? 100
+                  : Math.min(100, Math.round(t.weeklyPercent));
                 const weeklyWidthPct =
-                  t.weeklyUsed > 0 ? Math.max(4, Math.min(100, t.weeklyPercent)) : 0;
+                  t.weeklyPercent > 0
+                    ? Math.max(4, Math.min(100, t.weeklyPercent))
+                    : 0;
                 const fiveHourWidthPct =
-                  t.fiveHourUsed > 0 ? Math.max(4, Math.min(100, t.fiveHourPercent)) : 0;
+                  t.fiveHourPercent > 0
+                    ? Math.max(4, Math.min(100, t.fiveHourPercent))
+                    : 0;
+                const exhaustedReset = t.weeklyExhausted
+                  ? formatShortReset(t.weeklyResetsAt, nowMs)
+                  : t.fiveHourExhausted
+                    ? formatShortReset(t.fiveHourResetsAt, nowMs)
+                    : null;
+                const rowTitle = exhaustedReset
+                  ? `${t.title}: лимит исчерпан (сброс ${exhaustedReset}), 7д ${t.weeklyUsed}/${t.weeklyLimit}, 5ч ${t.fiveHourUsed}/${t.fiveHourLimit}`
+                  : `${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${Math.min(100, Math.round(t.weeklyPercent))}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`;
                 return (
                   <div
                     key={t.id}
-                    title={`${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${p}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`}
+                    title={rowTitle}
                     className="flex w-full items-center gap-1.5 text-[10.5px] leading-none"
                   >
                     <span
                       className="size-1.5 shrink-0 rounded-full"
-                      style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
+                      style={{
+                        backgroundColor: isExhausted
+                          ? "#dc2626"
+                          : ACCENT_COLORS[t.accent].dot,
+                      }}
                     />
                     <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
                       {shortTierLabel(t)}

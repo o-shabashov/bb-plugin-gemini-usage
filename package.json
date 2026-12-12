@@ -41,6 +41,7 @@
   },
   "scripts": {
     "build": "bb plugin build",
+    "test": "node --experimental-strip-types --test collector.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "bbMarketplace": {

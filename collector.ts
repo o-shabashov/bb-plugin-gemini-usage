@@ -9,11 +9,22 @@ import {
   type TierSnapshot,
 } from "./contract.ts";
 
-const FIVE_HOURS_MS = 5 * 3600 * 1000;
-const SEVEN_DAYS_MS = 7 * 86_400 * 1000;
+export const FIVE_HOURS_MS = 5 * 3600 * 1000;
+export const SEVEN_DAYS_MS = 7 * 86_400 * 1000;
+const UNKNOWN_QUOTA_FALLBACK_MS = 30 * 60_000;
+const MAX_RESET_DURATION_MS = 365 * 86_400_000;
+const ACCOUNT_SWITCH_GRACE_MS = 60_000;
 const MAX_CACHE_FILES = 256;
 
-type ModelTierId = Exclude<TierId, "antigravity">;
+export type ModelTierId = Exclude<TierId, "antigravity">;
+export type QuotaWindowKind = "five-hour" | "weekly";
+
+export interface QuotaExhaustionEvent {
+  exhaustedAtMs: number;
+  resetsAtMs: number;
+  window: QuotaWindowKind;
+  tiers: ModelTierId[];
+}
 
 interface PromptEvent {
   ts: number;
@@ -26,11 +37,18 @@ interface TokenEvent {
   tokens: number;
 }
 
+interface SuccessEvent {
+  ts: number;
+  tier: ModelTierId;
+}
+
 interface CachedTranscript {
   mtimeMs: number;
   size: number;
   prompts: PromptEvent[];
   tokens: TokenEvent[];
+  quotaEvents: QuotaExhaustionEvent[];
+  successes: SuccessEvent[];
 }
 
 const fileCache = new Map<string, CachedTranscript>();
@@ -109,6 +127,28 @@ const GEMINI_POOL_TIERS: ReadonlySet<TierId> = new Set([
 const MODEL_SELECTION_RE =
   /changed setting `Model Selection` from [^\n]+? to ([^.\n]+)\./gi;
 
+const INLINE_MAX_LENGTH = 600;
+const INLINE_LEADING_WARNING_RE = /^\u26a0\ufe0f?\s*/;
+const QUOTA_SUBJECT_RE = /\b(?:usage\s+limit|quota|rate\s+limit)\b/i;
+const QUOTA_STATE_RE =
+  /\b(?:reached|exceeded|exhausted|depleted|out\s+of\s+quota|ran\s+out)\b/i;
+const RESOURCE_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b|\bcode\s+429\b|\bHTTP\s+429\b/i;
+const RESETS_IN_RE =
+  /\bresets?\s+in\s+((?:\d+\s*(?:d|h|m|s)(?![a-z])(?:\s+(?=\d))?)+)(?!\s*\d)/i;
+const DURATION_PART_RE = /(\d+)\s*(d|h|m|s)(?![a-z])/gi;
+const FIVE_HOUR_HINT_RE = /\b5[-\s]?h(?:our|r)?s?\b/i;
+const WEEKLY_HINT_RE =
+  /\b(?:weekly|7[-\s]?day)\b|\bquota\s+reached\b[\s\S]*\bupgrade\s+your\s+subscription\b/i;
+const MESSAGE_HEADER_RE =
+  /\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)/i;
+
+const UNIT_MS: Record<string, number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+};
+
 function extractSelectedModel(text: string): string | null {
   let last: string | null = null;
   MODEL_SELECTION_RE.lastIndex = 0;
@@ -139,6 +179,131 @@ export function classifyModelTier(rawModel: string | null | undefined): ModelTie
   return "flash";
 }
 
+function parseDurationMs(rawDuration: string | undefined): number | null {
+  if (!rawDuration) return null;
+  let total = 0;
+  let matched = false;
+  for (const [, amount, unit] of rawDuration.matchAll(DURATION_PART_RE)) {
+    matched = true;
+    total += Number(amount) * UNIT_MS[unit!.toLowerCase()]!;
+    if (!Number.isFinite(total) || total > MAX_RESET_DURATION_MS) {
+      return null;
+    }
+  }
+  return matched && total > 0 ? Math.round(total) : null;
+}
+
+function inferExhaustedTiers(
+  text: string,
+  fallbackModel: string | null | undefined,
+): ModelTierId[] {
+  if (/\b(?:third[-\s]?party|claude|opus|sonnet|anthropic)\b/i.test(text)) {
+    return ["claude"];
+  }
+  if (/\bcarbon\b/i.test(text)) return ["carbon"];
+  if (/\bneon\b/i.test(text)) return ["neon"];
+  if (/\bhydrogen\b/i.test(text)) return ["hydrogen"];
+  if (/\bargon\b/i.test(text)) return ["argon"];
+  if (/\bflash\b/i.test(text)) return ["flash"];
+  if (fallbackModel && fallbackModel.trim().length > 0) {
+    const fallbackTier = classifyModelTier(fallbackModel);
+    if (/\bgemini\b/i.test(text) && fallbackTier === "claude") {
+      return ["carbon", "neon"];
+    }
+    return [fallbackTier];
+  }
+  if (/\bgemini\b/i.test(text)) {
+    return ["carbon", "neon"];
+  }
+  return [];
+}
+
+export function classifyQuotaWindow(
+  text: string,
+  durationMs: number | null,
+): QuotaWindowKind {
+  if (FIVE_HOUR_HINT_RE.test(text)) return "five-hour";
+  if (durationMs !== null && durationMs > FIVE_HOURS_MS) return "weekly";
+  if (WEEKLY_HINT_RE.test(text)) return "weekly";
+  return "five-hour";
+}
+
+export function parseQuotaExhaustionNotice(
+  rawText: string | null | undefined,
+  observedAtMs: number | null,
+  fallbackModel?: string | null,
+  options?: { requireInlineWarning?: boolean; requireSystemSender?: boolean },
+): QuotaExhaustionEvent | null {
+  if (typeof rawText !== "string" || rawText.length === 0) return null;
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) return null;
+
+  if (options?.requireInlineWarning) {
+    if (
+      trimmed.length > INLINE_MAX_LENGTH ||
+      !INLINE_LEADING_WARNING_RE.test(trimmed)
+    ) {
+      return null;
+    }
+  }
+
+  let effectiveObservedMs =
+    typeof observedAtMs === "number" && Number.isFinite(observedAtMs) && observedAtMs > 0
+      ? observedAtMs
+      : null;
+
+  const headerMatch = MESSAGE_HEADER_RE.exec(trimmed);
+  if (options?.requireSystemSender && headerMatch) {
+    const sender = (headerMatch[2] ?? "").toLowerCase();
+    if (sender !== "system") {
+      return null;
+    }
+    const msgTs = Date.parse(headerMatch[1] ?? "");
+    if (Number.isFinite(msgTs) && msgTs > 0) {
+      effectiveObservedMs = msgTs;
+    }
+  } else if (options?.requireSystemSender && !RESOURCE_EXHAUSTED_RE.test(trimmed)) {
+    return null;
+  }
+
+  if (effectiveObservedMs === null) return null;
+
+  const hasQuotaPhrase =
+    QUOTA_SUBJECT_RE.test(trimmed) && QUOTA_STATE_RE.test(trimmed);
+  const hasResourceExhausted =
+    RESOURCE_EXHAUSTED_RE.test(trimmed) &&
+    (hasQuotaPhrase || RESETS_IN_RE.test(trimmed));
+
+  if (!hasQuotaPhrase && !hasResourceExhausted) {
+    return null;
+  }
+
+  if (
+    !options?.requireInlineWarning &&
+    !RESOURCE_EXHAUSTED_RE.test(trimmed) &&
+    !RESETS_IN_RE.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const durationMs = parseDurationMs(RESETS_IN_RE.exec(trimmed)?.[1]);
+  const effectiveDurationMs = durationMs ?? UNKNOWN_QUOTA_FALLBACK_MS;
+  const resetsAtMs = Math.round(effectiveObservedMs + effectiveDurationMs);
+  if (!Number.isSafeInteger(resetsAtMs) || resetsAtMs <= effectiveObservedMs) {
+    return null;
+  }
+
+  const tiers = inferExhaustedTiers(trimmed, fallbackModel);
+  if (tiers.length === 0) return null;
+
+  return {
+    exhaustedAtMs: effectiveObservedMs,
+    resetsAtMs,
+    window: classifyQuotaWindow(trimmed, durationMs),
+    tiers,
+  };
+}
+
 function localDateKey(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
@@ -146,27 +311,37 @@ function localDateKey(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-function parseTranscriptContent(content: string): {
+export function parseTranscriptContent(content: string): {
   prompts: PromptEvent[];
   tokens: TokenEvent[];
+  quotaEvents: QuotaExhaustionEvent[];
+  successes: SuccessEvent[];
 } {
   const lines = content.split(/\r?\n/);
   interface RawStep {
-    kind: "input" | "planner" | "setting";
+    kind: "input" | "planner" | "setting" | "agent_task" | "quota_error";
     ts: number | null;
     model: string | null;
     tokens: number;
+    inlineWarning: boolean;
+    quotaText?: string;
+    requireSystemSender?: boolean;
   }
   const steps: RawStep[] = [];
   let fallbackModel: string | null = null;
+  let hasAnyUserInput = false;
 
   for (const line of lines) {
     if (!line) continue;
     const hasUserInput = line.includes('"USER_INPUT"');
     const hasPlanner = line.includes('"PLANNER_RESPONSE"');
+    const hasSystemMsg = line.includes('"SYSTEM_MESSAGE"');
+    const hasErrorMsg = line.includes('"ERROR_MESSAGE"');
     const hasSetting =
       line.includes("USER_SETTINGS_CHANGE") || line.includes("Model Selection");
-    if (!hasUserInput && !hasPlanner && !hasSetting) continue;
+    if (!hasUserInput && !hasPlanner && !hasSystemMsg && !hasErrorMsg && !hasSetting) {
+      continue;
+    }
 
     let parsed: Record<string, unknown>;
     try {
@@ -197,13 +372,23 @@ function parseTranscriptContent(content: string): {
         typeof parsed.output_tokens === "number" && Number.isFinite(parsed.output_tokens)
           ? Math.max(0, parsed.output_tokens)
           : 0;
+      const rawContent = typeof parsed.content === "string" ? parsed.content : "";
+      const inlineCheck =
+        rawContent.length > 0 && rawContent.length <= INLINE_MAX_LENGTH
+          ? parseQuotaExhaustionNotice(rawContent, ts, model ?? fallbackModel, {
+              requireInlineWarning: true,
+            })
+          : null;
       steps.push({
         kind: "planner",
         ts,
         model,
         tokens: input + cache + output,
+        inlineWarning: inlineCheck !== null,
+        ...(inlineCheck ? { quotaText: rawContent } : {}),
       });
     } else if (type === "USER_INPUT") {
+      hasAnyUserInput = true;
       const rawContent = typeof parsed.content === "string" ? parsed.content : "";
       const selected = rawContent.includes("Model Selection")
         ? extractSelectedModel(rawContent)
@@ -214,7 +399,57 @@ function parseTranscriptContent(content: string): {
         ts,
         model: selected,
         tokens: 0,
+        inlineWarning: false,
       });
+    } else if (type === "SYSTEM_MESSAGE") {
+      const rawContent = typeof parsed.content === "string" ? parsed.content : "";
+      if (
+        rawContent.includes("RESOURCE_EXHAUSTED") ||
+        rawContent.includes("429") ||
+        rawContent.includes("quota") ||
+        rawContent.includes("usage limit")
+      ) {
+        steps.push({
+          kind: "quota_error",
+          ts,
+          model: null,
+          tokens: 0,
+          inlineWarning: false,
+          quotaText: rawContent,
+          requireSystemSender: true,
+        });
+      }
+      const headerMatch = MESSAGE_HEADER_RE.exec(rawContent);
+      if (headerMatch) {
+        const sender = (headerMatch[2] ?? "").toLowerCase();
+        if (sender && sender !== "system") {
+          steps.push({
+            kind: "agent_task",
+            ts,
+            model: null,
+            tokens: 0,
+            inlineWarning: false,
+          });
+        }
+      }
+    } else if (type === "ERROR_MESSAGE") {
+      const errText =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : typeof parsed.content === "string"
+            ? parsed.content
+            : "";
+      if (errText) {
+        steps.push({
+          kind: "quota_error",
+          ts,
+          model: null,
+          tokens: 0,
+          inlineWarning: false,
+          quotaText: errText,
+          requireSystemSender: false,
+        });
+      }
     } else if (hasSetting) {
       const selected = extractSelectedModel(line);
       if (selected) {
@@ -224,6 +459,7 @@ function parseTranscriptContent(content: string): {
           ts,
           model: selected,
           tokens: 0,
+          inlineWarning: false,
         });
       }
     }
@@ -231,7 +467,11 @@ function parseTranscriptContent(content: string): {
 
   const prompts: PromptEvent[] = [];
   const tokens: TokenEvent[] = [];
+  const quotaEvents: QuotaExhaustionEvent[] = [];
+  const successes: SuccessEvent[] = [];
   let runningModel: string | null = fallbackModel;
+  let firstSubagentTaskTs: number | null = null;
+  let countedAnySubagentPrompt = false;
 
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i]!;
@@ -239,14 +479,47 @@ function parseTranscriptContent(content: string): {
       runningModel = step.model;
       continue;
     }
+    if (step.kind === "quota_error") {
+      const ev = parseQuotaExhaustionNotice(step.quotaText, step.ts, runningModel, {
+        requireSystemSender: step.requireSystemSender,
+      });
+      if (ev) quotaEvents.push(ev);
+      continue;
+    }
+    if (step.kind === "agent_task") {
+      if (!hasAnyUserInput && firstSubagentTaskTs === null && step.ts !== null) {
+        firstSubagentTaskTs = step.ts;
+      }
+      continue;
+    }
     if (step.kind === "planner") {
       if (step.model && !isSubWorkerModel(step.model)) runningModel = step.model;
-      if (step.ts !== null && step.tokens > 0) {
+      const tier = classifyModelTier(step.model ?? runningModel);
+      if (step.inlineWarning && step.quotaText) {
+        const ev = parseQuotaExhaustionNotice(
+          step.quotaText,
+          step.ts,
+          step.model ?? runningModel,
+          { requireInlineWarning: true },
+        );
+        if (ev) quotaEvents.push(ev);
+      } else if (step.ts !== null && step.tokens > 0) {
         tokens.push({
           ts: step.ts,
-          tier: classifyModelTier(step.model ?? runningModel),
+          tier,
           tokens: step.tokens,
         });
+        successes.push({
+          ts: step.ts,
+          tier,
+        });
+      }
+      if (!hasAnyUserInput && !countedAnySubagentPrompt) {
+        const promptTs = firstSubagentTaskTs ?? step.ts;
+        if (promptTs !== null) {
+          prompts.push({ ts: promptTs, tier });
+          countedAnySubagentPrompt = true;
+        }
       }
       continue;
     }
@@ -268,10 +541,14 @@ function parseTranscriptContent(content: string): {
     }
   }
 
-  return { prompts, tokens };
+  return { prompts, tokens, quotaEvents, successes };
 }
 
-function readCachedTranscript(path: string, mtimeMs: number, size: number): CachedTranscript | null {
+function readCachedTranscript(
+  path: string,
+  mtimeMs: number,
+  size: number,
+): CachedTranscript | null {
   const hit = fileCache.get(path);
   if (hit && hit.mtimeMs === mtimeMs && hit.size === size) {
     return hit;
@@ -292,12 +569,17 @@ function readCachedTranscript(path: string, mtimeMs: number, size: number): Cach
     size,
     prompts: parsed.prompts,
     tokens: parsed.tokens,
+    quotaEvents: parsed.quotaEvents,
+    successes: parsed.successes,
   };
   fileCache.set(path, entry);
   return entry;
 }
 
-function listRecentTranscriptPaths(geminiRoot: string, cutoffMs: number): Array<{
+function listRecentTranscriptPaths(
+  geminiRoot: string,
+  cutoffMs: number,
+): Array<{
   path: string;
   mtimeMs: number;
   size: number;
@@ -351,10 +633,68 @@ function pct(used: number, limit: number): number {
   return Math.round((used / limit) * 1000) / 10;
 }
 
+export function applyQuotaExhaustionToTiers(
+  tiers: TierSnapshot[],
+  events: readonly QuotaExhaustionEvent[],
+  nowMs: number,
+  lastSuccessByTier?: ReadonlyMap<ModelTierId, number>,
+): TierSnapshot[] {
+  if (events.length === 0) return tiers;
+
+  const active5h = new Map<ModelTierId, QuotaExhaustionEvent>();
+  const active7d = new Map<ModelTierId, QuotaExhaustionEvent>();
+
+  for (const ev of events) {
+    if (ev.resetsAtMs <= nowMs) continue;
+    if (ev.exhaustedAtMs > nowMs + ACCOUNT_SWITCH_GRACE_MS) continue;
+    for (const tierId of ev.tiers) {
+      const lastSuccess = lastSuccessByTier?.get(tierId) ?? null;
+      if (
+        lastSuccess !== null &&
+        lastSuccess > ev.exhaustedAtMs + ACCOUNT_SWITCH_GRACE_MS
+      ) {
+        continue;
+      }
+      const targetMap = ev.window === "weekly" ? active7d : active5h;
+      const prev = targetMap.get(tierId);
+      if (
+        !prev ||
+        ev.exhaustedAtMs > prev.exhaustedAtMs ||
+        (ev.exhaustedAtMs === prev.exhaustedAtMs && ev.resetsAtMs > prev.resetsAtMs)
+      ) {
+        targetMap.set(tierId, ev);
+      }
+    }
+  }
+
+  if (active5h.size === 0 && active7d.size === 0) return tiers;
+
+  return tiers.map((tier) => {
+    if (tier.id === "antigravity") return tier;
+    const hit5h = active5h.get(tier.id);
+    const hit7d = active7d.get(tier.id);
+    if (!hit5h && !hit7d) return tier;
+
+    const next = { ...tier };
+    if (hit5h) {
+      next.fiveHourExhausted = true;
+      next.fiveHourPercent = Math.max(100, next.fiveHourPercent);
+      next.fiveHourResetsAt = new Date(hit5h.resetsAtMs).toISOString();
+    }
+    if (hit7d) {
+      next.weeklyExhausted = true;
+      next.weeklyPercent = Math.max(100, next.weeklyPercent);
+      next.weeklyResetsAt = new Date(hit7d.resetsAtMs).toISOString();
+    }
+    return next;
+  });
+}
+
 export function collectLocalGeminiUsage(options?: {
   homeDir?: string;
   nowMs?: number;
   limits?: Partial<TierLimitsConfig>;
+  extraQuotaEvents?: readonly QuotaExhaustionEvent[];
 }): {
   observedAt: number;
   scannedFiles: number;
@@ -464,6 +804,11 @@ export function collectLocalGeminiUsage(options?: {
     if (ts >= fiveHoursAgo) item.tok5h += count;
   };
 
+  const collectedQuotaEvents: QuotaExhaustionEvent[] = [
+    ...(options?.extraQuotaEvents ?? []),
+  ];
+  const lastSuccessByTier = new Map<ModelTierId, number>();
+
   for (const file of files) {
     const parsed = readCachedTranscript(file.path, file.mtimeMs, file.size);
     if (!parsed) continue;
@@ -478,6 +823,21 @@ export function collectLocalGeminiUsage(options?: {
       if (t.ts < sevenDaysAgo || t.ts > nowMs + 60_000) continue;
       recordTokens(t.tier, t.ts, t.tokens);
       recordTokens("antigravity", t.ts, t.tokens);
+    }
+    for (const s of parsed.successes) {
+      if (s.ts > nowMs + 60_000) continue;
+      const prev = lastSuccessByTier.get(s.tier);
+      if (prev === undefined || s.ts > prev) {
+        lastSuccessByTier.set(s.tier, s.ts);
+      }
+      const tierAcc = acc.get(s.tier)!;
+      if (s.ts >= sevenDaysAgo && (tierAcc.lastActiveMs === null || s.ts > tierAcc.lastActiveMs)) {
+        tierAcc.lastActiveMs = s.ts;
+      }
+    }
+    for (const q of parsed.quotaEvents) {
+      if (q.exhaustedAtMs > nowMs + 60_000) continue;
+      collectedQuotaEvents.push(q);
     }
   }
 
@@ -499,7 +859,7 @@ export function collectLocalGeminiUsage(options?: {
     }
   }
 
-  const tiers: TierSnapshot[] = allTiers.map((id) => {
+  const baseTiers: TierSnapshot[] = allTiers.map((id) => {
     const meta = TIER_META[id];
     const item = acc.get(id)!;
     const [k5h, kDay, kWeek] = meta.limitKeys;
@@ -530,6 +890,7 @@ export function collectLocalGeminiUsage(options?: {
         effectiveOldest5hMs !== null
           ? new Date(effectiveOldest5hMs + FIVE_HOURS_MS).toISOString()
           : null,
+      fiveHourExhausted: false,
       dailyUsed: item.dailyUsed,
       dailyLimit,
       dailyPercent: pct(item.dailyUsed, dailyLimit),
@@ -541,6 +902,7 @@ export function collectLocalGeminiUsage(options?: {
         effectiveOldest7dMs !== null
           ? new Date(effectiveOldest7dMs + SEVEN_DAYS_MS).toISOString()
           : null,
+      weeklyExhausted: false,
       weeklyDays,
       tokens: {
         fiveHour: item.tok5h,
@@ -550,6 +912,13 @@ export function collectLocalGeminiUsage(options?: {
       lastActiveAt: item.lastActiveMs !== null ? new Date(item.lastActiveMs).toISOString() : null,
     };
   });
+
+  const tiers = applyQuotaExhaustionToTiers(
+    baseTiers,
+    collectedQuotaEvents,
+    nowMs,
+    lastSuccessByTier,
+  );
 
   return {
     observedAt: nowMs,

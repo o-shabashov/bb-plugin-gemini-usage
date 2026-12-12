@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  collectLocalGeminiUsage,
+  parseQuotaExhaustionNotice,
+  parseTranscriptContent,
+} from "./collector.ts";
+
+function writeTranscript(root: string, convId: string, lines: unknown[]): void {
+  const dir = join(
+    root,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    convId,
+    ".system_generated",
+    "logs",
+  );
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "transcript.jsonl"),
+    lines.map((l) => JSON.stringify(l)).join("\n") + "\n",
+    "utf8",
+  );
+}
+
+test("marks Claude 7d window 100% exhausted on system RESOURCE_EXHAUSTED notice", () => {
+  const home = mkdtempSync(join(tmpdir(), "gemini-usage-test-"));
+  try {
+    writeTranscript(home, "fb80ff40-main", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-12T08:25:00Z",
+        content: "Run QA batch",
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T08:25:10Z",
+        model: "claude-opus-5-5-high",
+        input_tokens: 1000,
+        cache_read_tokens: 4000,
+        output_tokens: 200,
+      },
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-12T08:27:03Z",
+        content:
+          'The following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T08:27:01Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent worker A (self) encountered an error: RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 103h4m9s.\n</SYSTEM_MESSAGE>',
+      },
+    ]);
+
+    const nowMs = Date.parse("2026-12-12T09:00:00Z");
+    const usage = collectLocalGeminiUsage({ homeDir: home, nowMs });
+    const claude = usage.tiers.find((t) => t.id === "claude")!;
+    assert.equal(claude.weeklyExhausted, true);
+    assert.equal(claude.weeklyPercent, 100);
+    assert.equal(claude.weeklyResetsAt, "2026-12-16T15:31:10.000Z");
+    assert.equal(claude.fiveHourExhausted, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("distinguishes 5-hour quota exhaustion from 7-day quota even with <5h left", () => {
+  const ts = Date.parse("2026-12-11T09:11:40Z");
+  const fiveHourEv = parseQuotaExhaustionNotice(
+    "[Message] timestamp=2026-12-11T09:11:40Z sender=system priority=MESSAGE_PRIORITY_HIGH content=RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h39m1s.",
+    ts,
+    "claude-opus-5-5-high",
+    { requireSystemSender: true },
+  );
+  assert.ok(fiveHourEv);
+  assert.equal(fiveHourEv.window, "five-hour");
+  assert.deepEqual(fiveHourEv.tiers, ["claude"]);
+  assert.equal(
+    new Date(fiveHourEv.resetsAtMs).toISOString(),
+    "2026-12-11T10:50:41.000Z",
+  );
+
+  const weeklyTailEv = parseQuotaExhaustionNotice(
+    "[Message] timestamp=2026-12-16T13:31:10Z sender=system content=RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h0m0s.",
+    Date.parse("2026-12-16T13:31:10Z"),
+    "claude-opus-5-5-high",
+    { requireSystemSender: true },
+  );
+  assert.ok(weeklyTailEv);
+  assert.equal(weeklyTailEv.window, "weekly");
+});
+
+test("ignores quoted quota strings in non-system agent prompts and normal assistant prose", () => {
+  const parsed = parseTranscriptContent(
+    [
+      JSON.stringify({
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-12T08:30:00Z",
+        content:
+          "[Message] timestamp=2026-12-12T08:30:00Z sender=873859ca-6685-4424-9a27-db87b77ec2f4 content=Investigate RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 103h4m9s.",
+      }),
+      JSON.stringify({
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T08:30:10Z",
+        model: "claude-opus-5-5-high",
+        input_tokens: 500,
+        output_tokens: 100,
+        content:
+          "Found in logs: RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 103h4m9s.",
+      }),
+    ].join("\n"),
+  );
+  assert.equal(parsed.quotaEvents.length, 0);
+  // Subagent conversation (no USER_INPUT) still counts 1 prompt and 600 tokens.
+  assert.equal(parsed.prompts.length, 1);
+  assert.equal(parsed.prompts[0]?.tier, "claude");
+  assert.equal(parsed.tokens[0]?.tokens, 600);
+});
+
+test("counts a multi-message swarm/subagent transcript without USER_INPUT as 1 prompt", () => {
+  const parsed = parseTranscriptContent(
+    [
+      JSON.stringify({
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-12T07:00:00Z",
+        content: "[Message] timestamp=2026-12-12T07:00:00Z sender=coordinator content=Task 1",
+      }),
+      JSON.stringify({
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T07:00:05Z",
+        model: "gemini-4-carbon-high",
+        input_tokens: 1000,
+        output_tokens: 200,
+      }),
+      JSON.stringify({
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-12T07:01:00Z",
+        content: "[Message] timestamp=2026-12-12T07:01:00Z sender=peer-worker content=Board ping",
+      }),
+      JSON.stringify({
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T07:01:05Z",
+        model: "gemini-4-carbon-high",
+        input_tokens: 1200,
+        output_tokens: 100,
+      }),
+    ].join("\n"),
+  );
+  assert.equal(parsed.prompts.length, 1);
+  assert.equal(parsed.prompts[0]?.tier, "carbon");
+  assert.equal(parsed.tokens.length, 2);
+});
+
+test("clears exhaustion automatically when a newer planner turn succeeds after account switch", () => {
+  const home = mkdtempSync(join(tmpdir(), "gemini-usage-switch-"));
+  try {
+    writeTranscript(home, "conv-exhausted", [
+      {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T08:30:00Z",
+        model: "claude-opus-5-5-high",
+        content:
+          "\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 80h0m0s.",
+      },
+    ]);
+    writeTranscript(home, "conv-new-account", [
+      {
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-12T09:10:00Z",
+        content: "Hello from fresh account",
+      },
+      {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T09:10:05Z",
+        model: "claude-opus-5-5-high",
+        input_tokens: 1200,
+        output_tokens: 150,
+      },
+    ]);
+
+    const usage = collectLocalGeminiUsage({
+      homeDir: home,
+      nowMs: Date.parse("2026-12-12T09:15:00Z"),
+    });
+    const claude = usage.tiers.find((t) => t.id === "claude")!;
+    assert.equal(claude.weeklyExhausted, false);
+    assert.ok(claude.weeklyPercent < 100);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
