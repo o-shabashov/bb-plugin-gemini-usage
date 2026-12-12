@@ -99,6 +99,31 @@ const MODEL_TIER_ORDER: readonly ModelTierId[] = [
 
 const RU_WEEKDAYS = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"] as const;
 
+const GEMINI_POOL_TIERS: ReadonlySet<TierId> = new Set([
+  "carbon",
+  "neon",
+  "hydrogen",
+  "flash",
+]);
+
+const MODEL_SELECTION_RE =
+  /changed setting `Model Selection` from [^\n]+? to ([^.\n]+)\./gi;
+
+function extractSelectedModel(text: string): string | null {
+  let last: string | null = null;
+  MODEL_SELECTION_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MODEL_SELECTION_RE.exec(text)) !== null) {
+    const value = match[1]?.trim();
+    if (value) last = value;
+  }
+  return last;
+}
+
+function isSubWorkerModel(model: string | null): boolean {
+  return model !== null && model.toLowerCase().includes("worker");
+}
+
 export function classifyModelTier(rawModel: string | null | undefined): ModelTierId {
   const lower = (rawModel ?? "").toLowerCase();
   if (lower.includes("carbon")) return "carbon";
@@ -109,6 +134,7 @@ export function classifyModelTier(rawModel: string | null | undefined): ModelTie
     return "claude";
   }
   if (lower.includes("flash") || lower.includes("lite")) return "flash";
+  if (lower.includes("orchestrator")) return "carbon";
   if (lower.includes("pro")) return "argon";
   return "flash";
 }
@@ -158,7 +184,7 @@ function parseTranscriptContent(content: string): {
 
     if (type === "PLANNER_RESPONSE") {
       const model = typeof parsed.model === "string" && parsed.model ? parsed.model : null;
-      if (model) fallbackModel = model;
+      if (model && !fallbackModel && !isSubWorkerModel(model)) fallbackModel = model;
       const input =
         typeof parsed.input_tokens === "number" && Number.isFinite(parsed.input_tokens)
           ? Math.max(0, parsed.input_tokens)
@@ -178,20 +204,28 @@ function parseTranscriptContent(content: string): {
         tokens: input + cache + output,
       });
     } else if (type === "USER_INPUT") {
+      const rawContent = typeof parsed.content === "string" ? parsed.content : "";
+      const selected = rawContent.includes("Model Selection")
+        ? extractSelectedModel(rawContent)
+        : null;
+      if (selected && !fallbackModel) fallbackModel = selected;
       steps.push({
         kind: "input",
         ts,
-        model: null,
+        model: selected,
         tokens: 0,
       });
     } else if (hasSetting) {
-      fallbackModel = line;
-      steps.push({
-        kind: "setting",
-        ts,
-        model: line,
-        tokens: 0,
-      });
+      const selected = extractSelectedModel(line);
+      if (selected) {
+        if (!fallbackModel) fallbackModel = selected;
+        steps.push({
+          kind: "setting",
+          ts,
+          model: selected,
+          tokens: 0,
+        });
+      }
     }
   }
 
@@ -206,7 +240,7 @@ function parseTranscriptContent(content: string): {
       continue;
     }
     if (step.kind === "planner") {
-      if (step.model) runningModel = step.model;
+      if (step.model && !isSubWorkerModel(step.model)) runningModel = step.model;
       if (step.ts !== null && step.tokens > 0) {
         tokens.push({
           ts: step.ts,
@@ -217,11 +251,12 @@ function parseTranscriptContent(content: string): {
       continue;
     }
     if (step.kind === "input" && step.ts !== null) {
+      if (step.model) runningModel = step.model;
       let turnModel: string | null = null;
       for (let j = i + 1; j < Math.min(steps.length, i + 20); j += 1) {
         const ahead = steps[j]!;
         if (ahead.kind === "input") break;
-        if (ahead.model) {
+        if (ahead.model && !isSubWorkerModel(ahead.model)) {
           turnModel = ahead.model;
           break;
         }
@@ -274,8 +309,9 @@ function listRecentTranscriptPaths(geminiRoot: string, cutoffMs: number): Array<
   } catch {
     return [];
   }
-  const results: Array<{ path: string; mtimeMs: number; size: number }> = [];
+  const byConvId = new Map<string, { path: string; mtimeMs: number; size: number }>();
   for (const appName of appDirs) {
+    if (appName.toLowerCase().includes("backup")) continue;
     const brainDir = join(geminiRoot, appName, "brain");
     let convDirs: string[];
     try {
@@ -294,13 +330,20 @@ function listRecentTranscriptPaths(geminiRoot: string, cutoffMs: number): Array<
       try {
         const st = statSync(transcriptPath);
         if (!st.isFile() || st.mtimeMs < cutoffMs) continue;
-        results.push({ path: transcriptPath, mtimeMs: st.mtimeMs, size: st.size });
+        const prev = byConvId.get(convId);
+        if (
+          !prev ||
+          st.mtimeMs > prev.mtimeMs ||
+          (st.mtimeMs === prev.mtimeMs && st.size > prev.size)
+        ) {
+          byConvId.set(convId, { path: transcriptPath, mtimeMs: st.mtimeMs, size: st.size });
+        }
       } catch {
         continue;
       }
     }
   }
-  return results;
+  return [...byConvId.values()];
 }
 
 function pct(used: number, limit: number): number {
@@ -438,6 +481,24 @@ export function collectLocalGeminiUsage(options?: {
     }
   }
 
+  let geminiOldest5hMs: number | null = null;
+  let geminiOldest7dMs: number | null = null;
+  for (const id of GEMINI_POOL_TIERS) {
+    const item = acc.get(id)!;
+    if (
+      item.oldest5hMs !== null &&
+      (geminiOldest5hMs === null || item.oldest5hMs < geminiOldest5hMs)
+    ) {
+      geminiOldest5hMs = item.oldest5hMs;
+    }
+    if (
+      item.oldest7dMs !== null &&
+      (geminiOldest7dMs === null || item.oldest7dMs < geminiOldest7dMs)
+    ) {
+      geminiOldest7dMs = item.oldest7dMs;
+    }
+  }
+
   const tiers: TierSnapshot[] = allTiers.map((id) => {
     const meta = TIER_META[id];
     const item = acc.get(id)!;
@@ -445,6 +506,10 @@ export function collectLocalGeminiUsage(options?: {
     const fiveHourLimit = limits[k5h];
     const dailyLimit = limits[kDay];
     const weeklyLimit = limits[kWeek];
+
+    const isGeminiPool = GEMINI_POOL_TIERS.has(id);
+    const effectiveOldest5hMs = isGeminiPool ? geminiOldest5hMs : item.oldest5hMs;
+    const effectiveOldest7dMs = isGeminiPool ? geminiOldest7dMs : item.oldest7dMs;
 
     const weeklyDays: DailyBucket[] = dayMeta.map((d) => ({
       dateKey: d.dateKey,
@@ -462,7 +527,9 @@ export function collectLocalGeminiUsage(options?: {
       fiveHourLimit,
       fiveHourPercent: pct(item.fiveHourUsed, fiveHourLimit),
       fiveHourResetsAt:
-        item.oldest5hMs !== null ? new Date(item.oldest5hMs + FIVE_HOURS_MS).toISOString() : null,
+        effectiveOldest5hMs !== null
+          ? new Date(effectiveOldest5hMs + FIVE_HOURS_MS).toISOString()
+          : null,
       dailyUsed: item.dailyUsed,
       dailyLimit,
       dailyPercent: pct(item.dailyUsed, dailyLimit),
@@ -471,7 +538,9 @@ export function collectLocalGeminiUsage(options?: {
       weeklyLimit,
       weeklyPercent: pct(item.weeklyUsed, weeklyLimit),
       weeklyResetsAt:
-        item.oldest7dMs !== null ? new Date(item.oldest7dMs + SEVEN_DAYS_MS).toISOString() : null,
+        effectiveOldest7dMs !== null
+          ? new Date(effectiveOldest7dMs + SEVEN_DAYS_MS).toISOString()
+          : null,
       weeklyDays,
       tokens: {
         fiveHour: item.tok5h,
