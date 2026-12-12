@@ -397,11 +397,6 @@ function TierCard({
           <span className="whitespace-nowrap text-[12.5px] font-semibold text-foreground">
             {tier.title}
           </span>
-          {tier.id === "antigravity" ? (
-            <span className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              Все агенты
-            </span>
-          ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {maxPct >= 85 ? (
@@ -454,95 +449,6 @@ function TierCard({
   );
 }
 
-function WeeklyActivityChart({ tiers }: { tiers: TierSnapshot[] }) {
-  const modelTiers = useMemo(
-    () => tiers.filter((t) => t.id !== "antigravity" && t.weeklyUsed > 0),
-    [tiers],
-  );
-  const agy = tiers.find((t) => t.id === "antigravity");
-  const days = agy?.weeklyDays ?? modelTiers[0]?.weeklyDays ?? [];
-  if (days.length === 0) return null;
-
-  const maxDayTotal = Math.max(
-    4,
-    ...days.map((_, idx) =>
-      modelTiers.reduce((sum, t) => sum + (t.weeklyDays[idx]?.count ?? 0), 0),
-    ),
-  );
-
-  return (
-    <div className="rounded-lg border border-border/80 bg-background/65 px-3 py-2.5">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="whitespace-nowrap text-[11.5px] font-medium text-muted-foreground">
-          Активность за 7 дней
-        </span>
-        <div className="flex flex-wrap items-center justify-end gap-2.5">
-          {modelTiers.map((t) => (
-            <span
-              key={t.id}
-              className="flex items-center gap-1 whitespace-nowrap text-[10.5px] text-muted-foreground"
-            >
-              <span
-                className="size-1.5 rounded-full"
-                style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
-              />
-              {shortTierLabel(t)}
-            </span>
-          ))}
-        </div>
-      </div>
-
-      <div className="grid grid-cols-7 gap-2 pt-0.5">
-        {days.map((day, idx) => {
-          const dayTotal = modelTiers.reduce(
-            (sum, t) => sum + (t.weeklyDays[idx]?.count ?? 0),
-            0,
-          );
-          return (
-            <div
-              key={day.dateKey}
-              className="flex flex-col items-center gap-1"
-              title={`${day.dateKey}: ${dayTotal} запр.`}
-            >
-              <div className="flex h-10 w-full items-end justify-center gap-0.5 rounded bg-secondary/45 px-1 pb-0.5">
-                {modelTiers.length === 0 ? (
-                  <span className="h-0.5 w-2 rounded-full bg-border" />
-                ) : (
-                  modelTiers.map((t) => {
-                    const c = t.weeklyDays[idx]?.count ?? 0;
-                    const h = c > 0 ? Math.max(4, Math.round((c / maxDayTotal) * 34)) : 2;
-                    return (
-                      <span
-                        key={t.id}
-                        className="w-1.5 rounded-t-sm transition-[height] duration-300"
-                        style={{
-                          height: `${h}px`,
-                          backgroundColor:
-                            c > 0 ? ACCENT_COLORS[t.accent].dot : "rgba(128,128,128,0.2)",
-                        }}
-                      />
-                    );
-                  })
-                )}
-              </div>
-              <span
-                className={cn(
-                  "font-mono text-[10px] leading-none",
-                  day.isToday
-                    ? "font-semibold text-foreground"
-                    : "text-subtle-foreground",
-                )}
-              >
-                {day.dayLabel}
-              </span>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 function GeminiUsageDashboard({
   onDismiss,
   fullPage = false,
@@ -561,8 +467,8 @@ function GeminiUsageDashboard({
   const visibleTiers = useMemo(() => {
     if (!report) return [];
     return report.tiers.filter((t) => {
+      if (t.id === "antigravity") return false;
       if (showZeroTiers) return true;
-      if (t.id === "antigravity") return true;
       if (t.weeklyUsed > 0 || t.dailyUsed > 0 || t.fiveHourUsed > 0) return true;
       return t.id === "carbon" || t.id === "neon";
     });
@@ -712,7 +618,6 @@ function GeminiUsageDashboard({
             {visibleTiers.map((tier) => (
               <TierCard key={tier.id} tier={tier} filter={filter} nowMs={nowMs} />
             ))}
-            <WeeklyActivityChart tiers={report.tiers} />
           </>
         )}
       </div>
