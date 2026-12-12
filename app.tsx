@@ -103,7 +103,7 @@ function shortTierLabel(tier: TierSnapshot): string {
     case "flash":
       return "Flash";
     case "claude":
-      return "Claude";
+      return "Opus";
     case "antigravity":
       return "Всего";
   }
@@ -579,7 +579,7 @@ const FLOATING_PORTAL_ID = "bb-gemini-usage-floating-portal";
 function UsageOverlayManager() {
   const pluginId = experimental_usePluginId();
   const { values: settings } = useSettings();
-  const { report, nowMs } = useSharedUsage();
+  const { report } = useSharedUsage();
   const hud = useHudOpen();
 
   const [dockNode, setDockNode] = useState<HTMLElement | null>(null);
@@ -716,106 +716,78 @@ function UsageOverlayManager() {
     };
   }, [hud.open, pluginId]);
 
-  const topTiers = useMemo(() => {
+  const sidebarTiers = useMemo(() => {
     if (!report) return [];
-    return report.tiers
-      .filter((t) => t.id !== "antigravity" && (t.fiveHourUsed > 0 || t.weeklyUsed > 0))
-      .sort(
-        (a, b) =>
-          Math.max(b.fiveHourPercent, b.weeklyPercent) -
-          Math.max(a.fiveHourPercent, a.weeklyPercent),
-      )
-      .slice(0, 2);
+    const order = ["carbon", "neon", "claude"] as const;
+    return order
+      .map((id) => report.tiers.find((t) => t.id === id))
+      .filter((t): t is TierSnapshot => t !== undefined);
   }, [report]);
-
-  const resetLabel = report ? formatShortReset(report.primaryResetAt, nowMs) : null;
 
   return (
     <>
-      {stripEnabled && dockNode && report
+      {stripEnabled && dockNode && report && sidebarTiers.length > 0
         ? createPortal(
             <button
               type="button"
               onClick={() => toggleHud("sidebar")}
-              title="Открыть виджет лимитов Gemini и Antigravity"
+              title="Недельные лимиты (7 дней) - клик открывает подробности"
               className={cn(
-                "flex w-full flex-col gap-1 rounded-lg border px-2 py-1.5 text-left transition-colors",
+                "flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
                 hud.open
                   ? "border-primary/50 bg-sidebar-accent text-sidebar-foreground"
                   : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
               )}
             >
-              <div className="flex w-full items-center justify-between gap-1.5">
-                <div className="flex items-center gap-1.5">
-                  <CircularRing
-                    percent={report.agyMaxPercent}
-                    size={16}
-                    strokeWidth={2.1}
-                    color="#a78bfa"
-                    kind="agy"
-                  />
-                  <CircularRing
-                    percent={report.geminiMaxPercent}
-                    size={16}
-                    strokeWidth={2.1}
-                    color="#38bdf8"
-                    kind="gemini"
-                  />
-                  <span className="whitespace-nowrap text-[11px] font-medium text-sidebar-foreground">
-                    Gemini{" "}
-                    <span className="font-mono font-semibold tabular-nums">
-                      {report.geminiMaxPercent}%
-                    </span>
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1 font-mono text-[10px] tabular-nums text-subtle-foreground">
-                  {resetLabel ? (
-                    <span className="whitespace-nowrap">{resetLabel}</span>
-                  ) : null}
-                  <Icon
-                    name={hud.open ? "ChevronDown" : "ChevronUp"}
-                    className="size-3 text-muted-foreground"
-                  />
-                </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                {sidebarTiers.map((t) => {
+                  const p = Math.min(100, Math.round(t.weeklyPercent));
+                  const widthPct =
+                    t.weeklyUsed > 0 ? Math.max(4, Math.min(100, t.weeklyPercent)) : 0;
+                  return (
+                    <div
+                      key={t.id}
+                      className="flex items-center gap-1.5 text-[10.5px] leading-none"
+                    >
+                      <span
+                        className="size-1.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
+                      />
+                      <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
+                        {shortTierLabel(t)}
+                      </span>
+                      <div className="h-1 flex-1 overflow-hidden rounded-full bg-border/70">
+                        {widthPct > 0 ? (
+                          <div
+                            className="h-full rounded-full transition-[width] duration-300 ease-out"
+                            style={{
+                              width: `${widthPct}%`,
+                              background: barBackground(t.weeklyPercent, t.accent),
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                      <span
+                        className={cn(
+                          "w-8 shrink-0 text-right font-mono font-semibold tabular-nums",
+                          p >= 90
+                            ? "text-destructive"
+                            : p >= 75
+                              ? "text-warning"
+                              : "text-sidebar-foreground",
+                        )}
+                      >
+                        {p}%
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
 
-              {topTiers.length > 0 ? (
-                <div className="flex w-full items-center justify-between gap-2 text-[10.5px] leading-none">
-                  {topTiers.map((t) => {
-                    const p = Math.min(
-                      100,
-                      Math.round(Math.max(t.fiveHourPercent, t.weeklyPercent)),
-                    );
-                    return (
-                      <span
-                        key={t.id}
-                        className="flex min-w-0 items-center gap-1 whitespace-nowrap"
-                      >
-                        <span
-                          className="size-1.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: ACCENT_COLORS[t.accent].dot }}
-                        />
-                        <span className="text-muted-foreground">
-                          {shortTierLabel(t)}
-                        </span>
-                        <span
-                          className={cn(
-                            "font-mono font-semibold tabular-nums",
-                            p >= 90
-                              ? "text-destructive"
-                              : p >= 75
-                                ? "text-warning"
-                                : "text-sidebar-foreground",
-                          )}
-                        >
-                          {p}%
-                        </span>
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : null}
+              <Icon
+                name={hud.open ? "ChevronDown" : "ChevronUp"}
+                className="size-3 shrink-0 text-muted-foreground"
+              />
             </button>,
             dockNode,
           )
