@@ -96,7 +96,7 @@ const providerUsageSourceContract = defineRpcContract({
 function maxTierExhaustion(tier: TierSnapshot): number {
   return Math.min(
     100,
-    Math.round(Math.max(tier.fiveHourPercent, tier.dailyPercent, tier.weeklyPercent)),
+    Math.round(Math.max(tier.fiveHourPercent, tier.weeklyPercent)),
   );
 }
 
@@ -170,12 +170,6 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: posInt,
       default: DEFAULT_TIER_LIMITS.carbon5h,
     },
-    carbonDaily: {
-      type: "number",
-      label: "Gemini 4 Carbon - лимит в день",
-      experimental_schema: posInt,
-      default: DEFAULT_TIER_LIMITS.carbonDaily,
-    },
     carbonWeekly: {
       type: "number",
       label: "Gemini 4 Carbon - лимит за 7 дней",
@@ -187,12 +181,6 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Gemini 4 Neon - лимит 5ч (запросов)",
       experimental_schema: posInt,
       default: DEFAULT_TIER_LIMITS.neon5h,
-    },
-    neonDaily: {
-      type: "number",
-      label: "Gemini 4 Neon - лимит в день",
-      experimental_schema: posInt,
-      default: DEFAULT_TIER_LIMITS.neonDaily,
     },
     neonWeekly: {
       type: "number",
@@ -206,12 +194,6 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: posInt,
       default: DEFAULT_TIER_LIMITS.claude5h,
     },
-    claudeDaily: {
-      type: "number",
-      label: "Claude Opus - лимит в день",
-      experimental_schema: posInt,
-      default: DEFAULT_TIER_LIMITS.claudeDaily,
-    },
     claudeWeekly: {
       type: "number",
       label: "Claude Opus - лимит за 7 дней",
@@ -223,12 +205,6 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Antigravity (всего) - лимит 5ч",
       experimental_schema: posInt,
       default: DEFAULT_TIER_LIMITS.agy5h,
-    },
-    agyDaily: {
-      type: "number",
-      label: "Antigravity (всего) - лимит в день",
-      experimental_schema: posInt,
-      default: DEFAULT_TIER_LIMITS.agyDaily,
     },
     agyWeekly: {
       type: "number",
@@ -246,16 +222,12 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       ...DEFAULT_TIER_LIMITS,
       carbon5h: vals.carbon5h,
-      carbonDaily: vals.carbonDaily,
       carbonWeekly: vals.carbonWeekly,
       neon5h: vals.neon5h,
-      neonDaily: vals.neonDaily,
       neonWeekly: vals.neonWeekly,
       claude5h: vals.claude5h,
-      claudeDaily: vals.claudeDaily,
       claudeWeekly: vals.claudeWeekly,
       agy5h: vals.agy5h,
-      agyDaily: vals.agyDaily,
       agyWeekly: vals.agyWeekly,
     };
   }
@@ -483,7 +455,7 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       {
         name: "status",
-        summary: "Вывести расход за 5ч, сегодня и 7 дней",
+        summary: "Вывести расход за 5ч и 7 дней",
         usage: "bb gemini-usage [status] [--refresh] [--json]",
       },
     ],
@@ -502,7 +474,7 @@ export default async function plugin(bb: BbPluginApi) {
         for (const t of report.tiers) {
           if (t.weeklyUsed === 0 && t.id !== "antigravity") continue;
           lines.push(
-            `  ${t.title.padEnd(18)} 5ч: ${String(t.fiveHourUsed).padStart(3)}/${t.fiveHourLimit} (${Math.round(t.fiveHourPercent)}%) | сегодня: ${String(t.dailyUsed).padStart(3)}/${t.dailyLimit} (${Math.round(t.dailyPercent)}%) | 7д: ${String(t.weeklyUsed).padStart(3)}/${t.weeklyLimit} (${Math.round(t.weeklyPercent)}%) | токены 7д: ${formatCompactTokens(t.tokens.weekly)}`,
+            `  ${t.title.padEnd(18)} 5ч: ${String(t.fiveHourUsed).padStart(3)}/${t.fiveHourLimit} (${Math.round(t.fiveHourPercent)}%) | 7д: ${String(t.weeklyUsed).padStart(3)}/${t.weeklyLimit} (${Math.round(t.weeklyPercent)}%) | токены 7д: ${formatCompactTokens(t.tokens.weekly)}`,
           );
         }
       }

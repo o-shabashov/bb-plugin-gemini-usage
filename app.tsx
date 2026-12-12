@@ -12,8 +12,6 @@ import type { HostUsageReport, rpcContract, TierSnapshot } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
-type WindowFilter = "all" | "5h" | "today" | "7d";
-
 const ACCENT_COLORS: Record<
   TierSnapshot["accent"],
   { dot: string; bar: string; ring: string }
@@ -370,21 +368,15 @@ function MetricBarRow({
 
 function TierCard({
   tier,
-  filter,
   nowMs,
 }: {
   tier: TierSnapshot;
-  filter: WindowFilter;
   nowMs: number;
 }) {
-  const maxPct = Math.max(tier.fiveHourPercent, tier.dailyPercent, tier.weeklyPercent);
+  const maxPct = Math.max(tier.fiveHourPercent, tier.weeklyPercent);
   const reset5h = formatShortReset(tier.fiveHourResetsAt, nowMs);
-  const tokLabel =
-    filter === "5h"
-      ? formatCompactTokens(tier.tokens.fiveHour)
-      : filter === "today"
-        ? formatCompactTokens(tier.tokens.today)
-        : formatCompactTokens(tier.tokens.weekly);
+  const reset7d = formatShortReset(tier.weeklyResetsAt, nowMs);
+  const tokLabel = formatCompactTokens(tier.tokens.weekly);
 
   return (
     <div className="rounded-lg border border-border/80 bg-background/65 px-3 py-2.5">
@@ -407,7 +399,7 @@ function TierCard({
           {tier.tokens.weekly > 0 ? (
             <span
               className="whitespace-nowrap rounded bg-secondary/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
-              title="Сумма входных, кэшированных и выходных токенов"
+              title="Сумма входных, кэшированных и выходных токенов за 7 дней"
             >
               {tokLabel} ток
             </span>
@@ -416,34 +408,22 @@ function TierCard({
       </div>
 
       <div className="space-y-1.5">
-        {filter === "all" || filter === "5h" ? (
-          <MetricBarRow
-            label="5ч окно"
-            used={tier.fiveHourUsed}
-            limit={tier.fiveHourLimit}
-            percent={tier.fiveHourPercent}
-            resetText={reset5h}
-            accent={tier.accent}
-          />
-        ) : null}
-        {filter === "all" || filter === "today" ? (
-          <MetricBarRow
-            label="Сегодня"
-            used={tier.dailyUsed}
-            limit={tier.dailyLimit}
-            percent={tier.dailyPercent}
-            accent={tier.accent}
-          />
-        ) : null}
-        {filter === "all" || filter === "7d" ? (
-          <MetricBarRow
-            label="7 дней"
-            used={tier.weeklyUsed}
-            limit={tier.weeklyLimit}
-            percent={tier.weeklyPercent}
-            accent={tier.accent}
-          />
-        ) : null}
+        <MetricBarRow
+          label="5ч окно"
+          used={tier.fiveHourUsed}
+          limit={tier.fiveHourLimit}
+          percent={tier.fiveHourPercent}
+          resetText={reset5h}
+          accent={tier.accent}
+        />
+        <MetricBarRow
+          label="7 дней"
+          used={tier.weeklyUsed}
+          limit={tier.weeklyLimit}
+          percent={tier.weeklyPercent}
+          resetText={reset7d}
+          accent={tier.accent}
+        />
       </div>
     </div>
   );
@@ -460,7 +440,6 @@ function GeminiUsageDashboard({
   const navigate = useBbNavigate();
   const { values: settings } = useSettings();
   const { state, report, nowMs, refresh, selectHost } = useSharedUsage();
-  const [filter, setFilter] = useState<WindowFilter>("all");
 
   const showZeroTiers = settings?.showZeroTiers === true;
 
@@ -469,12 +448,10 @@ function GeminiUsageDashboard({
     return report.tiers.filter((t) => {
       if (t.id === "antigravity") return false;
       if (showZeroTiers) return true;
-      if (t.weeklyUsed > 0 || t.dailyUsed > 0 || t.fiveHourUsed > 0) return true;
+      if (t.weeklyUsed > 0 || t.fiveHourUsed > 0) return true;
       return t.id === "carbon" || t.id === "neon";
     });
   }, [report, showZeroTiers]);
-
-  const nearestReset = report ? formatShortReset(report.primaryResetAt, nowMs) : null;
 
   return (
     <div className="flex min-h-0 flex-col text-foreground">
@@ -499,11 +476,6 @@ function GeminiUsageDashboard({
           <span className="whitespace-nowrap text-[13px] font-semibold">
             Лимиты Gemini
           </span>
-          {nearestReset ? (
-            <span className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-muted-foreground">
-              5ч: {nearestReset}
-            </span>
-          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -565,38 +537,6 @@ function GeminiUsageDashboard({
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5">
-        <div className="flex items-center gap-0.5 rounded-md bg-background/80 p-0.5">
-          {(
-            [
-              ["all", "Все"],
-              ["5h", "5ч"],
-              ["today", "Сегодня"],
-              ["7d", "7д"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setFilter(id)}
-              className={cn(
-                "whitespace-nowrap rounded px-2.5 py-0.5 text-[11px] font-medium transition-colors",
-                filter === id
-                  ? "bg-secondary text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {report ? (
-          <span className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-subtle-foreground">
-            {report.scannedFiles} сессий за 7д
-          </span>
-        ) : null}
-      </div>
-
       <div
         className={cn(
           "space-y-2 overflow-y-auto p-3",
@@ -616,7 +556,7 @@ function GeminiUsageDashboard({
         ) : (
           <>
             {visibleTiers.map((tier) => (
-              <TierCard key={tier.id} tier={tier} filter={filter} nowMs={nowMs} />
+              <TierCard key={tier.id} tier={tier} nowMs={nowMs} />
             ))}
           </>
         )}
@@ -779,11 +719,11 @@ function UsageOverlayManager() {
   const topTiers = useMemo(() => {
     if (!report) return [];
     return report.tiers
-      .filter((t) => t.id !== "antigravity" && (t.fiveHourUsed > 0 || t.dailyUsed > 0))
+      .filter((t) => t.id !== "antigravity" && (t.fiveHourUsed > 0 || t.weeklyUsed > 0))
       .sort(
         (a, b) =>
-          Math.max(b.fiveHourPercent, b.dailyPercent) -
-          Math.max(a.fiveHourPercent, a.dailyPercent),
+          Math.max(b.fiveHourPercent, b.weeklyPercent) -
+          Math.max(a.fiveHourPercent, a.weeklyPercent),
       )
       .slice(0, 2);
   }, [report]);
@@ -845,7 +785,7 @@ function UsageOverlayManager() {
                   {topTiers.map((t) => {
                     const p = Math.min(
                       100,
-                      Math.round(Math.max(t.fiveHourPercent, t.dailyPercent)),
+                      Math.round(Math.max(t.fiveHourPercent, t.weeklyPercent)),
                     );
                     return (
                       <span
