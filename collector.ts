@@ -11,10 +11,11 @@ import {
 
 export const FIVE_HOURS_MS = 5 * 3600 * 1000;
 export const SEVEN_DAYS_MS = 7 * 86_400 * 1000;
+const HISTORY_SCAN_MS = 28 * 86_400 * 1000;
 const UNKNOWN_QUOTA_FALLBACK_MS = 30 * 60_000;
 const MAX_RESET_DURATION_MS = 365 * 86_400_000;
 const ACCOUNT_SWITCH_GRACE_MS = 60_000;
-const MAX_CACHE_FILES = 256;
+const MAX_CACHE_FILES = 512;
 
 export type ModelTierId = Exclude<TierId, "antigravity">;
 export type QuotaWindowKind = "five-hour" | "weekly";
@@ -116,13 +117,6 @@ const MODEL_TIER_ORDER: readonly ModelTierId[] = [
 ];
 
 const RU_WEEKDAYS = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"] as const;
-
-const GEMINI_POOL_TIERS: ReadonlySet<TierId> = new Set([
-  "carbon",
-  "neon",
-  "hydrogen",
-  "flash",
-]);
 
 const MODEL_SELECTION_RE =
   /changed setting `Model Selection` from [^\n]+? to ([^.\n]+)\./gi;
@@ -514,7 +508,11 @@ export function parseTranscriptContent(content: string): {
           tier,
         });
       }
-      if (!hasAnyUserInput && !countedAnySubagentPrompt) {
+      if (
+        !hasAnyUserInput &&
+        !countedAnySubagentPrompt &&
+        !isSubWorkerModel(step.model)
+      ) {
         const promptTs = firstSubagentTaskTs ?? step.ts;
         if (promptTs !== null) {
           prompts.push({ ts: promptTs, tier });
@@ -690,11 +688,55 @@ export function applyQuotaExhaustionToTiers(
   });
 }
 
+function detectAccountCutoffMs(geminiRoot: string): number | null {
+  const installIdPath = join(geminiRoot, "antigravity-cli", "installation_id");
+  try {
+    const st = statSync(installIdPath);
+    if (st.isFile() && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) {
+      return st.mtimeMs;
+    }
+  } catch {
+    // No installation marker (e.g. unit tests or older setups).
+  }
+  return null;
+}
+
+export function computeFixedWindow(
+  timestamps: readonly number[],
+  durationMs: number,
+  nowMs: number,
+): { startMs: number; endMs: number } | null {
+  if (timestamps.length === 0) return null;
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  let windowStart: number | null = null;
+  let windowEnd: number | null = null;
+  for (const ts of sorted) {
+    if (!Number.isFinite(ts) || ts > nowMs + 60_000) continue;
+    if (windowEnd === null || ts >= windowEnd) {
+      windowStart = ts;
+      windowEnd = ts + durationMs;
+    }
+  }
+  if (windowStart === null || windowEnd === null || nowMs >= windowEnd) {
+    return null;
+  }
+  return { startMs: windowStart, endMs: windowEnd };
+}
+
+type QuotaPoolKey = "gemini" | "claude" | "argon";
+
+function quotaPoolForTier(id: ModelTierId): QuotaPoolKey {
+  if (id === "claude") return "claude";
+  if (id === "argon") return "argon";
+  return "gemini";
+}
+
 export function collectLocalGeminiUsage(options?: {
   homeDir?: string;
   nowMs?: number;
   limits?: Partial<TierLimitsConfig>;
   extraQuotaEvents?: readonly QuotaExhaustionEvent[];
+  accountCutoffMs?: number | null;
 }): {
   observedAt: number;
   scannedFiles: number;
@@ -723,7 +765,6 @@ export function collectLocalGeminiUsage(options?: {
     0,
     0,
   ).getTime();
-  const fiveHoursAgo = nowMs - FIVE_HOURS_MS;
   const sevenDaysAgo = nowMs - SEVEN_DAYS_MS;
 
   const dayMeta: Array<{ dateKey: string; dayLabel: string; isToday: boolean }> = [];
@@ -747,10 +788,8 @@ export function collectLocalGeminiUsage(options?: {
 
   interface Accumulator {
     fiveHourUsed: number;
-    oldest5hMs: number | null;
     dailyUsed: number;
     weeklyUsed: number;
-    oldest7dMs: number | null;
     lastActiveMs: number | null;
     byDay: Map<string, number>;
     tok5h: number;
@@ -763,10 +802,8 @@ export function collectLocalGeminiUsage(options?: {
   for (const id of allTiers) {
     acc.set(id, {
       fiveHourUsed: 0,
-      oldest5hMs: null,
       dailyUsed: 0,
       weeklyUsed: 0,
-      oldest7dMs: null,
       lastActiveMs: null,
       byDay: new Map(),
       tok5h: 0,
@@ -776,56 +813,46 @@ export function collectLocalGeminiUsage(options?: {
   }
 
   const geminiRoot = join(home, ".gemini");
-  const files = listRecentTranscriptPaths(geminiRoot, sevenDaysAgo - 86_400_000);
-
-  const recordPrompt = (id: TierId, ts: number, dateKey: string) => {
-    const item = acc.get(id)!;
-    if (ts >= sevenDaysAgo) {
-      item.weeklyUsed += 1;
-      if (item.oldest7dMs === null || ts < item.oldest7dMs) item.oldest7dMs = ts;
-      if (item.lastActiveMs === null || ts > item.lastActiveMs) item.lastActiveMs = ts;
-    }
-    if (dayKeySet.has(dateKey)) {
-      item.byDay.set(dateKey, (item.byDay.get(dateKey) ?? 0) + 1);
-    }
-    if (ts >= todayStart) {
-      item.dailyUsed += 1;
-    }
-    if (ts >= fiveHoursAgo) {
-      item.fiveHourUsed += 1;
-      if (item.oldest5hMs === null || ts < item.oldest5hMs) item.oldest5hMs = ts;
-    }
-  };
-
-  const recordTokens = (id: TierId, ts: number, count: number) => {
-    const item = acc.get(id)!;
-    if (ts >= sevenDaysAgo) item.tok7d += count;
-    if (ts >= todayStart) item.tokToday += count;
-    if (ts >= fiveHoursAgo) item.tok5h += count;
-  };
+  const accountCutoffMs =
+    options?.accountCutoffMs !== undefined
+      ? options.accountCutoffMs
+      : detectAccountCutoffMs(geminiRoot);
+  const scanCutoffMs = Math.max(
+    nowMs - HISTORY_SCAN_MS,
+    accountCutoffMs !== null ? accountCutoffMs - 86_400_000 : 0,
+  );
+  const files = listRecentTranscriptPaths(geminiRoot, scanCutoffMs);
+  const recent7dFileCount = files.filter((f) => f.mtimeMs >= sevenDaysAgo).length;
 
   const collectedQuotaEvents: QuotaExhaustionEvent[] = [
     ...(options?.extraQuotaEvents ?? []),
   ];
   const lastSuccessByTier = new Map<ModelTierId, number>();
+  const allPrompts: PromptEvent[] = [];
+  const allTokens: TokenEvent[] = [];
+  const poolPromptTs: Record<QuotaPoolKey, number[]> = {
+    gemini: [],
+    claude: [],
+    argon: [],
+  };
 
   for (const file of files) {
     const parsed = readCachedTranscript(file.path, file.mtimeMs, file.size);
     if (!parsed) continue;
     for (const p of parsed.prompts) {
       if (p.ts > nowMs + 60_000) continue;
-      const dk = localDateKey(new Date(p.ts));
-      if (p.ts < sevenDaysAgo && !dayKeySet.has(dk)) continue;
-      recordPrompt(p.tier, p.ts, dk);
-      recordPrompt("antigravity", p.ts, dk);
+      if (accountCutoffMs !== null && p.ts < accountCutoffMs) continue;
+      allPrompts.push(p);
+      poolPromptTs[quotaPoolForTier(p.tier)].push(p.ts);
     }
     for (const t of parsed.tokens) {
-      if (t.ts < sevenDaysAgo || t.ts > nowMs + 60_000) continue;
-      recordTokens(t.tier, t.ts, t.tokens);
-      recordTokens("antigravity", t.ts, t.tokens);
+      if (t.ts > nowMs + 60_000) continue;
+      if (accountCutoffMs !== null && t.ts < accountCutoffMs) continue;
+      allTokens.push(t);
     }
     for (const s of parsed.successes) {
       if (s.ts > nowMs + 60_000) continue;
+      if (accountCutoffMs !== null && s.ts < accountCutoffMs) continue;
       const prev = lastSuccessByTier.get(s.tier);
       if (prev === undefined || s.ts > prev) {
         lastSuccessByTier.set(s.tier, s.ts);
@@ -837,27 +864,88 @@ export function collectLocalGeminiUsage(options?: {
     }
     for (const q of parsed.quotaEvents) {
       if (q.exhaustedAtMs > nowMs + 60_000) continue;
+      if (accountCutoffMs !== null && q.exhaustedAtMs < accountCutoffMs) continue;
       collectedQuotaEvents.push(q);
     }
   }
 
-  let geminiOldest5hMs: number | null = null;
-  let geminiOldest7dMs: number | null = null;
-  for (const id of GEMINI_POOL_TIERS) {
+  const poolWindows5h: Record<QuotaPoolKey, { startMs: number; endMs: number } | null> = {
+    gemini: computeFixedWindow(poolPromptTs.gemini, FIVE_HOURS_MS, nowMs),
+    claude: computeFixedWindow(poolPromptTs.claude, FIVE_HOURS_MS, nowMs),
+    argon: computeFixedWindow(poolPromptTs.argon, FIVE_HOURS_MS, nowMs),
+  };
+  const poolWindows7d: Record<QuotaPoolKey, { startMs: number; endMs: number } | null> = {
+    gemini: computeFixedWindow(poolPromptTs.gemini, SEVEN_DAYS_MS, nowMs),
+    claude: computeFixedWindow(poolPromptTs.claude, SEVEN_DAYS_MS, nowMs),
+    argon: computeFixedWindow(poolPromptTs.argon, SEVEN_DAYS_MS, nowMs),
+  };
+
+  const recordPrompt = (
+    id: TierId,
+    ts: number,
+    dateKey: string,
+    w5: { startMs: number; endMs: number } | null,
+    w7: { startMs: number; endMs: number } | null,
+  ) => {
     const item = acc.get(id)!;
-    if (
-      item.oldest5hMs !== null &&
-      (geminiOldest5hMs === null || item.oldest5hMs < geminiOldest5hMs)
-    ) {
-      geminiOldest5hMs = item.oldest5hMs;
+    if (w7 && ts >= w7.startMs && ts < w7.endMs) {
+      item.weeklyUsed += 1;
+      if (item.lastActiveMs === null || ts > item.lastActiveMs) item.lastActiveMs = ts;
     }
-    if (
-      item.oldest7dMs !== null &&
-      (geminiOldest7dMs === null || item.oldest7dMs < geminiOldest7dMs)
-    ) {
-      geminiOldest7dMs = item.oldest7dMs;
+    if (dayKeySet.has(dateKey)) {
+      item.byDay.set(dateKey, (item.byDay.get(dateKey) ?? 0) + 1);
     }
+    if (ts >= todayStart) {
+      item.dailyUsed += 1;
+    }
+    if (w5 && ts >= w5.startMs && ts < w5.endMs) {
+      item.fiveHourUsed += 1;
+    }
+  };
+
+  const recordTokens = (
+    id: TierId,
+    ts: number,
+    count: number,
+    w5: { startMs: number; endMs: number } | null,
+    w7: { startMs: number; endMs: number } | null,
+  ) => {
+    const item = acc.get(id)!;
+    if (w7 && ts >= w7.startMs && ts < w7.endMs) item.tok7d += count;
+    if (ts >= todayStart) item.tokToday += count;
+    if (w5 && ts >= w5.startMs && ts < w5.endMs) item.tok5h += count;
+  };
+
+  for (const p of allPrompts) {
+    const pool = quotaPoolForTier(p.tier);
+    const w5 = poolWindows5h[pool];
+    const w7 = poolWindows7d[pool];
+    const dk = localDateKey(new Date(p.ts));
+    if (!w7 && !w5 && !dayKeySet.has(dk) && p.ts < todayStart) continue;
+    recordPrompt(p.tier, p.ts, dk, w5, w7);
+    recordPrompt("antigravity", p.ts, dk, w5, w7);
   }
+
+  for (const t of allTokens) {
+    const pool = quotaPoolForTier(t.tier);
+    const w5 = poolWindows5h[pool];
+    const w7 = poolWindows7d[pool];
+    if (!w7 && !w5 && t.ts < todayStart) continue;
+    recordTokens(t.tier, t.ts, t.tokens, w5, w7);
+    recordTokens("antigravity", t.ts, t.tokens, w5, w7);
+  }
+
+  const earliestEnd = (
+    windows: Array<{ startMs: number; endMs: number } | null>,
+  ): number | null => {
+    let min: number | null = null;
+    for (const w of windows) {
+      if (w && (min === null || w.endMs < min)) min = w.endMs;
+    }
+    return min;
+  };
+  const agyReset5hMs = earliestEnd(Object.values(poolWindows5h));
+  const agyReset7dMs = earliestEnd(Object.values(poolWindows7d));
 
   const baseTiers: TierSnapshot[] = allTiers.map((id) => {
     const meta = TIER_META[id];
@@ -867,9 +955,14 @@ export function collectLocalGeminiUsage(options?: {
     const dailyLimit = limits[kDay];
     const weeklyLimit = limits[kWeek];
 
-    const isGeminiPool = GEMINI_POOL_TIERS.has(id);
-    const effectiveOldest5hMs = isGeminiPool ? geminiOldest5hMs : item.oldest5hMs;
-    const effectiveOldest7dMs = isGeminiPool ? geminiOldest7dMs : item.oldest7dMs;
+    const reset5hMs =
+      id === "antigravity"
+        ? agyReset5hMs
+        : (poolWindows5h[quotaPoolForTier(id)]?.endMs ?? null);
+    const reset7dMs =
+      id === "antigravity"
+        ? agyReset7dMs
+        : (poolWindows7d[quotaPoolForTier(id)]?.endMs ?? null);
 
     const weeklyDays: DailyBucket[] = dayMeta.map((d) => ({
       dateKey: d.dateKey,
@@ -886,10 +979,7 @@ export function collectLocalGeminiUsage(options?: {
       fiveHourUsed: item.fiveHourUsed,
       fiveHourLimit,
       fiveHourPercent: pct(item.fiveHourUsed, fiveHourLimit),
-      fiveHourResetsAt:
-        effectiveOldest5hMs !== null
-          ? new Date(effectiveOldest5hMs + FIVE_HOURS_MS).toISOString()
-          : null,
+      fiveHourResetsAt: reset5hMs !== null ? new Date(reset5hMs).toISOString() : null,
       fiveHourExhausted: false,
       dailyUsed: item.dailyUsed,
       dailyLimit,
@@ -898,10 +988,7 @@ export function collectLocalGeminiUsage(options?: {
       weeklyUsed: item.weeklyUsed,
       weeklyLimit,
       weeklyPercent: pct(item.weeklyUsed, weeklyLimit),
-      weeklyResetsAt:
-        effectiveOldest7dMs !== null
-          ? new Date(effectiveOldest7dMs + SEVEN_DAYS_MS).toISOString()
-          : null,
+      weeklyResetsAt: reset7dMs !== null ? new Date(reset7dMs).toISOString() : null,
       weeklyExhausted: false,
       weeklyDays,
       tokens: {
@@ -922,7 +1009,7 @@ export function collectLocalGeminiUsage(options?: {
 
   return {
     observedAt: nowMs,
-    scannedFiles: files.length,
+    scannedFiles: recent7dFileCount,
     tiers,
   };
 }

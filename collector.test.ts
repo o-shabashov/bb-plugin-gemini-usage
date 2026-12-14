@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  FIVE_HOURS_MS,
+  SEVEN_DAYS_MS,
   collectLocalGeminiUsage,
+  computeFixedWindow,
   parseQuotaExhaustionNotice,
   parseTranscriptContent,
 } from "./collector.ts";
@@ -200,6 +203,92 @@ test("clears exhaustion automatically when a newer planner turn succeeds after a
     const claude = usage.tiers.find((t) => t.id === "claude")!;
     assert.equal(claude.weeklyExhausted, false);
     assert.ok(claude.weeklyPercent < 100);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("uses fixed-cycle 5h and 7d windows anchored to first prompt after previous reset", () => {
+  const t1 = Date.parse("2026-12-10T12:58:49Z");
+  const t2 = Date.parse("2026-12-14T01:55:02Z");
+  const t3 = Date.parse("2026-12-14T04:10:00Z");
+
+  // During active 7d cycle started Dec 10 12:58:49Z -> ends Dec 17 12:58:49Z.
+  const w7Active = computeFixedWindow([t1, t2, t3], SEVEN_DAYS_MS, Date.parse("2026-12-14T04:29:00Z"));
+  assert.deepEqual(w7Active, {
+    startMs: t1,
+    endMs: Date.parse("2026-12-17T12:58:49Z"),
+  });
+
+  // Immediately after 5h window started at 01:55:02Z expires at 06:55:02Z, window resets cleanly (not rolling).
+  const w5Active = computeFixedWindow([t1, t2, t3], FIVE_HOURS_MS, Date.parse("2026-12-14T04:29:00Z"));
+  assert.deepEqual(w5Active, {
+    startMs: t2,
+    endMs: Date.parse("2026-12-14T06:55:02Z"),
+  });
+  const w5Expired = computeFixedWindow([t1, t2, t3], FIVE_HOURS_MS, Date.parse("2026-12-14T06:56:00Z"));
+  assert.equal(w5Expired, null);
+});
+
+test("excludes pre-cutoff transcripts and internal flash sub-worker sessions from prompt counts", () => {
+  const home = mkdtempSync(join(tmpdir(), "gemini-usage-cutoff-"));
+  try {
+    writeTranscript(home, "old-pre-account", [
+      {
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-07T04:38:53Z",
+        content: "The user changed setting `Model Selection` from None to Gemini 4 Neon (High).",
+      },
+      {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-07T04:39:00Z",
+        input_tokens: 500,
+        output_tokens: 100,
+      },
+    ]);
+    writeTranscript(home, "current-cycle", [
+      {
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-10T12:58:49Z",
+        content: "Start current cycle",
+      },
+      {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T12:58:55Z",
+        model: "gemini-4-carbon-high",
+        input_tokens: 800,
+        output_tokens: 200,
+      },
+    ]);
+    writeTranscript(home, "internal-flash-worker", [
+      {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-12T10:31:23Z",
+        model: "gemini-flash-worker-agy",
+        input_tokens: 1000,
+        output_tokens: 200,
+      },
+    ]);
+
+    const usage = collectLocalGeminiUsage({
+      homeDir: home,
+      nowMs: Date.parse("2026-12-14T04:29:00Z"),
+      accountCutoffMs: Date.parse("2026-12-09T15:21:32Z"),
+    });
+    const carbon = usage.tiers.find((t) => t.id === "carbon")!;
+    const neon = usage.tiers.find((t) => t.id === "neon")!;
+    const flash = usage.tiers.find((t) => t.id === "flash")!;
+
+    assert.equal(carbon.weeklyUsed, 1);
+    assert.equal(neon.weeklyUsed, 0);
+    assert.equal(flash.weeklyUsed, 0);
+    assert.equal(carbon.weeklyResetsAt, "2026-12-17T12:58:49.000Z");
+    assert.equal(neon.weeklyResetsAt, "2026-12-17T12:58:49.000Z");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

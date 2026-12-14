@@ -38,12 +38,12 @@ export const tierLimitsInputSchema = z.object({
 export type TierLimitsConfig = z.infer<typeof tierLimitsInputSchema>;
 
 export const DEFAULT_TIER_LIMITS: TierLimitsConfig = {
-  carbon5h: 35,
-  carbonDaily: 60,
-  carbonWeekly: 250,
-  neon5h: 25,
-  neonDaily: 40,
-  neonWeekly: 180,
+  carbon5h: 120,
+  carbonDaily: 200,
+  carbonWeekly: 400,
+  neon5h: 75,
+  neonDaily: 120,
+  neonWeekly: 250,
   hydrogen5h: 20,
   hydrogenDaily: 25,
   hydrogenWeekly: 30,
@@ -56,9 +56,9 @@ export const DEFAULT_TIER_LIMITS: TierLimitsConfig = {
   claude5h: 25,
   claudeDaily: 40,
   claudeWeekly: 60,
-  agy5h: 80,
-  agyDaily: 140,
-  agyWeekly: 600,
+  agy5h: 120,
+  agyDaily: 200,
+  agyWeekly: 400,
 };
 
 export const dailyBucketSchema = z.object({
