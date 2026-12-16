@@ -4,8 +4,10 @@ import {
   type PluginTurnFailedEvent,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { fetchAgyUsage } from "./agy-usage.ts";
 import {
   applyQuotaExhaustionToTiers,
+  buildPoolsFromTiers,
   classifyModelTier,
   classifyQuotaWindow,
   collectLocalGeminiUsage,
@@ -19,20 +21,21 @@ import {
   rpcContract,
   USAGE_UPDATED_CHANNEL,
   type HostUsageReport,
+  type PoolSnapshot,
   type TierLimitsConfig,
   type TierSnapshot,
+  type UsageSource,
 } from "./contract.ts";
 
 export { rpcContract };
-export type { HostUsageReport, TierSnapshot };
+export type { HostUsageReport, PoolSnapshot, TierSnapshot };
 
 const CACHE_TTL_MS = 15_000;
-const HOST_RPC_TIMEOUT_MS = 8_000;
+const HOST_RPC_TIMEOUT_MS = 20_000;
 const UNKNOWN_QUOTA_COOLDOWN_MS = 30 * 60_000;
 const GLOBAL_HOST_KEY = "*";
 const KV_QUOTA_BLOCKS_KEY = "quota-blocks";
 
-const GEMINI_TIER_IDS = new Set(["carbon", "neon", "hydrogen", "argon", "flash"]);
 const TRACKED_PROVIDERS = new Set(["antigravity-plus", "acp-antigravity"]);
 
 interface PersistedQuotaBlock extends QuotaExhaustionEvent {
@@ -113,12 +116,11 @@ const providerUsageSourceContract = defineRpcContract({
   },
 });
 
-function maxTierExhaustion(tier: TierSnapshot): number {
-  if (tier.fiveHourExhausted || tier.weeklyExhausted) return 100;
-  return Math.min(
-    100,
-    Math.round(Math.max(tier.fiveHourPercent, tier.weeklyPercent)),
-  );
+function maxPoolExhaustion(pool: PoolSnapshot): number {
+  if (pool.fiveHourExhausted || pool.weeklyExhausted) return 100;
+  const fiveHour = pool.fiveHourDisabled ? 0 : pool.fiveHourPercent;
+  const weekly = pool.weeklyDisabled ? 0 : pool.weeklyPercent;
+  return Math.min(100, Math.round(Math.max(fiveHour, weekly)));
 }
 
 function isQuotaFailure(event: PluginTurnFailedEvent): boolean {
@@ -166,46 +168,50 @@ function extractRateLimitFailureWindow(
 function summarizeReport(
   hostId: string,
   hostName: string,
-  raw: { observedAt: number; scannedFiles: number; tiers: TierSnapshot[] },
+  raw: {
+    observedAt: number;
+    scannedFiles: number;
+    source: UsageSource;
+    pools: PoolSnapshot[];
+    tiers: TierSnapshot[];
+  },
   extraEvents: readonly QuotaExhaustionEvent[],
 ): HostUsageReport {
-  const lastSuccessByTier = new Map<ModelTierId, number>();
-  for (const t of raw.tiers) {
-    if (t.id === "antigravity" || !t.lastActiveAt) continue;
-    const ms = Date.parse(t.lastActiveAt);
-    if (Number.isFinite(ms) && ms > 0) {
-      lastSuccessByTier.set(t.id, ms);
+  let tiers = raw.tiers;
+  let pools = raw.pools;
+
+  // Apply persisted 429 blocks only in transcript fallback mode; live agy usage is authoritative.
+  if (raw.source === "transcript" && extraEvents.length > 0) {
+    const lastSuccessByTier = new Map<ModelTierId, number>();
+    for (const t of raw.tiers) {
+      if (t.id === "antigravity" || !t.lastActiveAt) continue;
+      const ms = Date.parse(t.lastActiveAt);
+      if (Number.isFinite(ms) && ms > 0) {
+        lastSuccessByTier.set(t.id, ms);
+      }
     }
+    tiers = applyQuotaExhaustionToTiers(
+      raw.tiers,
+      extraEvents,
+      raw.observedAt,
+      lastSuccessByTier,
+    );
+    pools = buildPoolsFromTiers(tiers, null);
   }
 
-  const tiers =
-    extraEvents.length > 0
-      ? applyQuotaExhaustionToTiers(raw.tiers, extraEvents, raw.observedAt, lastSuccessByTier)
-      : raw.tiers;
+  const geminiPool = pools.find((p) => p.id === "gemini");
+  const geminiMax = geminiPool ? maxPoolExhaustion(geminiPool) : 0;
+  const primaryResetAt =
+    (geminiPool?.weeklyExhausted
+      ? geminiPool.weeklyResetsAt
+      : geminiPool?.fiveHourResetsAt ?? geminiPool?.weeklyResetsAt) ??
+    pools.find((p) => p.fiveHourResetsAt)?.fiveHourResetsAt ??
+    pools.find((p) => p.weeklyResetsAt)?.weeklyResetsAt ??
+    null;
 
-  const geminiTiers = tiers.filter((t) => GEMINI_TIER_IDS.has(t.id));
-  const agyTier = tiers.find((t) => t.id === "antigravity");
-
-  let geminiMax = 0;
-  let primaryResetAt: string | null = null;
-  for (const tier of geminiTiers) {
-    const m = maxTierExhaustion(tier);
-    if (m >= geminiMax) {
-      geminiMax = m;
-      const tierReset =
-        tier.weeklyExhausted && tier.weeklyResetsAt
-          ? tier.weeklyResetsAt
-          : tier.fiveHourResetsAt;
-      if (tierReset) primaryResetAt = tierReset;
-    }
-  }
-  if (!primaryResetAt && agyTier?.fiveHourResetsAt) {
-    primaryResetAt = agyTier.fiveHourResetsAt;
-  }
-
-  let peakAcrossAll = agyTier ? maxTierExhaustion(agyTier) : geminiMax;
-  for (const tier of tiers) {
-    const m = maxTierExhaustion(tier);
+  let peakAcrossAll = geminiMax;
+  for (const pool of pools) {
+    const m = maxPoolExhaustion(pool);
     if (m > peakAcrossAll) peakAcrossAll = m;
   }
 
@@ -214,14 +220,17 @@ function summarizeReport(
     hostName,
     observedAt: raw.observedAt,
     scannedFiles: raw.scannedFiles,
+    source: raw.source,
     geminiMaxPercent: geminiMax,
     agyMaxPercent: peakAcrossAll,
     primaryResetAt,
+    pools,
     tiers,
   };
 }
 
 function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(0)}k`;
   return String(Math.round(n));
@@ -467,7 +476,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const raw = await hostClient.call(
         "collectUsage",
-        { limits },
+        { limits, force },
         { hostId, signal: AbortSignal.timeout(HOST_RPC_TIMEOUT_MS) },
       );
       const report = summarizeReport(hostId, hostName, raw, extraEvents);
@@ -475,7 +484,12 @@ export default async function plugin(bb: BbPluginApi) {
       return report;
     } catch (error) {
       if (isPrimaryLocal) {
-        const raw = collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents });
+        const agyUsage = await fetchAgyUsage({ force });
+        const raw = collectLocalGeminiUsage({
+          limits,
+          extraQuotaEvents: extraEvents,
+          agyUsage,
+        });
         const report = summarizeReport(hostId, hostName, raw, extraEvents);
         cache.set(hostId, report);
         return report;
@@ -502,10 +516,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (rawHosts.length === 0) {
       const limits = await currentLimits();
       const extraEvents = blocksForHost("local", Date.now());
+      const agyUsage = await fetchAgyUsage({ force });
       const localReport = summarizeReport(
         "local",
         "Локальный мак",
-        collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents }),
+        collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents, agyUsage }),
         extraEvents,
       );
       cache.set("local", localReport);
@@ -647,72 +662,43 @@ export default async function plugin(bb: BbPluginApi) {
         const isPrimary = host.id === (sysConfig?.primaryHostId ?? host.id);
         try {
           const report = await collectForHost(host.id, host.name, refresh, isPrimary);
-          const activeModelTiers = report.tiers.filter(
-            (t) =>
-              t.id !== "antigravity" &&
-              (t.weeklyUsed > 0 ||
-                t.fiveHourExhausted ||
-                t.weeklyExhausted ||
-                t.id === "carbon" ||
-                t.id === "neon"),
-          );
-          const agyTier = report.tiers.find((t) => t.id === "antigravity");
           const windows = [];
-          for (const tier of activeModelTiers) {
-            const shortName = tier.title
-              .replace(/^Gemini 4 /, "Gemini ")
-              .replace(/^Claude Opus$/, "Claude");
-            windows.push({
-              kind: "custom" as const,
-              id: `${tier.id}:5h`,
-              label: `${shortName} 5h`,
-              usedPercent: tier.fiveHourExhausted
-                ? 100
-                : Math.min(100, Math.round(tier.fiveHourPercent)),
-              resetsAt: tier.fiveHourResetsAt,
-              model: tier.id,
-              cost: null,
-            });
-            windows.push({
-              kind: "custom" as const,
-              id: `${tier.id}:7d`,
-              label: `${shortName} 7d`,
-              usedPercent: tier.weeklyExhausted
-                ? 100
-                : Math.min(100, Math.round(tier.weeklyPercent)),
-              resetsAt: tier.weeklyResetsAt,
-              model: tier.id,
-              cost: null,
-            });
-          }
-          if (agyTier) {
-            windows.push({
-              kind: "five-hour" as const,
-              id: "agy:5h",
-              label: "Antigravity 5h",
-              usedPercent: Math.min(100, Math.round(agyTier.fiveHourPercent)),
-              resetsAt: agyTier.fiveHourResetsAt,
-              model: null,
-              cost: null,
-            });
-            windows.push({
-              kind: "weekly" as const,
-              id: "agy:7d",
-              label: "Antigravity 7d",
-              usedPercent: Math.min(100, Math.round(agyTier.weeklyPercent)),
-              resetsAt: agyTier.weeklyResetsAt,
-              model: null,
-              cost: null,
-            });
+          for (const pool of report.pools) {
+            if (!pool.fiveHourDisabled) {
+              windows.push({
+                kind: "custom" as const,
+                id: `${pool.id}:5h`,
+                label: `${pool.title} 5h`,
+                usedPercent: pool.fiveHourExhausted
+                  ? 100
+                  : Math.min(100, Math.round(pool.fiveHourPercent)),
+                resetsAt: pool.fiveHourResetsAt,
+                model: pool.id,
+                cost: null,
+              });
+            }
+            if (!pool.weeklyDisabled) {
+              windows.push({
+                kind: "custom" as const,
+                id: `${pool.id}:7d`,
+                label: `${pool.title} 7d`,
+                usedPercent: pool.weeklyExhausted
+                  ? 100
+                  : Math.min(100, Math.round(pool.weeklyPercent)),
+                resetsAt: pool.weeklyResetsAt,
+                model: pool.id,
+                cost: null,
+              });
+            }
           }
           return {
-            accountKey: `local-transcript:${host.id}`,
+            accountKey: `antigravity-usage:${host.id}`,
             observedAt: report.observedAt,
             usage: {
               status: "ok" as const,
               plan: null,
               accountEmail: null,
-              planLabel: "Transcript",
+              planLabel: report.source === "agy" ? "Antigravity" : "Transcript",
               windows,
             },
           };
@@ -758,25 +744,24 @@ export default async function plugin(bb: BbPluginApi) {
       const now = Date.now();
       const lines: string[] = [];
       for (const report of result.hosts) {
+        const srcTag = report.source === "agy" ? "agy usage" : "оценка по логам";
         lines.push(
-          `${report.hostName} (${report.scannedFiles} сессий за 7д): Gemini пик ${report.geminiMaxPercent}%, всего ${report.agyMaxPercent}%`,
+          `${report.hostName} (${srcTag}, ${report.scannedFiles} сессий за 7д): Gemini ${report.geminiMaxPercent}%, пик ${report.agyMaxPercent}%`,
         );
-        for (const t of report.tiers) {
-          if (
-            t.weeklyUsed === 0 &&
-            !t.fiveHourExhausted &&
-            !t.weeklyExhausted &&
-            t.id !== "antigravity"
-          ) {
-            continue;
-          }
-          const exhaustedTag = t.weeklyExhausted
-            ? ` | лимит 7д исчерпан (сброс через ${formatResetCountdown(t.weeklyResetsAt, now)})`
-            : t.fiveHourExhausted
-              ? ` | лимит 5ч исчерпан (сброс через ${formatResetCountdown(t.fiveHourResetsAt, now)})`
+        for (const p of report.pools) {
+          const pct5h = p.fiveHourDisabled
+            ? "не активно"
+            : `${p.fiveHourExhausted ? 100 : Math.min(100, Math.round(p.fiveHourPercent))}%${p.fiveHourResetsAt ? ` (сброс ${formatResetCountdown(p.fiveHourResetsAt, now)})` : ""}`;
+          const pct7d = p.weeklyDisabled
+            ? "не активно"
+            : `${p.weeklyExhausted ? 100 : Math.min(100, Math.round(p.weeklyPercent))}%${p.weeklyResetsAt ? ` (сброс ${formatResetCountdown(p.weeklyResetsAt, now)})` : ""}`;
+          const breakdown =
+            p.models.length > 0
+              ? ` | ${p.models.map((m) => `${m.label}: ${m.weeklyPrompts}`).join(", ")}`
               : "";
+          const tok = p.tokens.weekly > 0 ? ` | ${formatCompactTokens(p.tokens.weekly)} ток` : "";
           lines.push(
-            `  ${t.title.padEnd(18)} 5ч: ${String(t.fiveHourUsed).padStart(3)}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%) | 7д: ${String(t.weeklyUsed).padStart(3)}/${t.weeklyLimit} (${Math.min(100, Math.round(t.weeklyPercent))}%) | токены 7д: ${formatCompactTokens(t.tokens.weekly)}${exhaustedTag}`,
+            `  ${p.title.padEnd(14)} 5ч: ${pct5h} | 7д: ${pct7d}${tok}${breakdown}`,
           );
         }
       }

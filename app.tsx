@@ -8,7 +8,7 @@ import {
   useRpc,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
-import type { HostUsageReport, rpcContract, TierSnapshot } from "./server";
+import type { HostUsageReport, PoolSnapshot, rpcContract, TierSnapshot } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
@@ -95,31 +95,13 @@ function formatShortReset(iso: string | null, nowMs: number): string | null {
 }
 
 function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
   if (tokens >= 1_000) {
     const k = tokens / 1_000;
     return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
   }
   return String(Math.round(tokens));
-}
-
-function shortTierLabel(tier: TierSnapshot): string {
-  switch (tier.id) {
-    case "carbon":
-      return "Carbon";
-    case "neon":
-      return "Neon";
-    case "hydrogen":
-      return "Hydrogen";
-    case "argon":
-      return "Argon";
-    case "flash":
-      return "Flash";
-    case "claude":
-      return "Opus";
-    case "antigravity":
-      return "Всего";
-  }
 }
 
 interface SharedUsageState {
@@ -317,22 +299,22 @@ function CircularRing({
 
 function MetricBarRow({
   label,
-  used,
-  limit,
+  prompts = 0,
   percent,
   exhausted = false,
+  disabled = false,
   resetText,
   accent,
 }: {
   label: string;
-  used: number;
-  limit: number;
+  prompts?: number;
   percent: number;
   exhausted?: boolean;
+  disabled?: boolean;
   resetText?: string | null;
   accent: TierSnapshot["accent"];
 }) {
-  const effectivePercent = exhausted ? Math.max(100, percent) : percent;
+  const effectivePercent = disabled ? 0 : exhausted ? 100 : percent;
   const clamped = Math.min(100, Math.round(effectivePercent));
   const widthPct =
     effectivePercent > 0 ? Math.max(2.5, Math.min(100, effectivePercent)) : 0;
@@ -344,31 +326,46 @@ function MetricBarRow({
           <span className="w-14 shrink-0 whitespace-nowrap font-medium text-muted-foreground">
             {label}
           </span>
-          {resetText ? (
+          {!disabled && resetText ? (
             <span className="whitespace-nowrap text-[10px] text-subtle-foreground">
               сброс {resetText}
             </span>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2.5 font-mono tabular-nums">
-          <span className="whitespace-nowrap text-[10.5px] text-subtle-foreground">
-            {exhausted && used < limit ? `${used} (лимит)` : `${used} / ${limit}`}
-          </span>
-          <span
-            className={cn(
-              "w-8 text-right text-[11px] font-semibold",
-              clamped >= 90
-                ? "text-destructive"
-                : clamped >= 75
-                  ? "text-warning"
-                  : "text-foreground",
-            )}
-          >
-            {clamped}%
-          </span>
+          {disabled ? (
+            <span className="whitespace-nowrap font-sans text-[10.5px] text-subtle-foreground">
+              не активно
+            </span>
+          ) : (
+            <>
+              {prompts > 0 ? (
+                <span className="whitespace-nowrap text-[10.5px] text-subtle-foreground">
+                  {prompts} запр
+                </span>
+              ) : null}
+              <span
+                className={cn(
+                  "w-8 text-right text-[11px] font-semibold",
+                  clamped >= 90
+                    ? "text-destructive"
+                    : clamped >= 75
+                      ? "text-warning"
+                      : "text-foreground",
+                )}
+              >
+                {clamped}%
+              </span>
+            </>
+          )}
         </div>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/70">
+      <div
+        className={cn(
+          "h-1.5 w-full overflow-hidden rounded-full",
+          disabled ? "bg-border/40" : "bg-border/70",
+        )}
+      >
         {widthPct > 0 ? (
           <div
             className="h-full rounded-full transition-[width] duration-300 ease-out"
@@ -383,18 +380,21 @@ function MetricBarRow({
   );
 }
 
-function TierCard({
-  tier,
+function PoolCard({
+  pool,
   nowMs,
 }: {
-  tier: TierSnapshot;
+  pool: PoolSnapshot;
   nowMs: number;
 }) {
-  const maxPct = Math.max(tier.fiveHourPercent, tier.weeklyPercent);
-  const isExhausted = tier.fiveHourExhausted || tier.weeklyExhausted;
-  const reset5h = formatShortReset(tier.fiveHourResetsAt, nowMs);
-  const reset7d = formatShortReset(tier.weeklyResetsAt, nowMs);
-  const tokLabel = formatCompactTokens(tier.tokens.weekly);
+  const maxPct = Math.max(
+    pool.fiveHourDisabled ? 0 : pool.fiveHourPercent,
+    pool.weeklyDisabled ? 0 : pool.weeklyPercent,
+  );
+  const isExhausted = pool.fiveHourExhausted || pool.weeklyExhausted;
+  const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
+  const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
+  const tokLabel = formatCompactTokens(pool.tokens.weekly);
 
   return (
     <div className="rounded-lg border border-border/80 bg-background/65 px-3 py-2.5">
@@ -405,11 +405,11 @@ function TierCard({
             style={{
               backgroundColor: isExhausted
                 ? "#dc2626"
-                : ACCENT_COLORS[tier.accent].dot,
+                : ACCENT_COLORS[pool.accent].dot,
             }}
           />
           <span className="whitespace-nowrap text-[12.5px] font-semibold text-foreground">
-            {tier.title}
+            {pool.title}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -422,10 +422,10 @@ function TierCard({
               Почти лимит
             </span>
           ) : null}
-          {tier.tokens.weekly > 0 ? (
+          {pool.tokens.weekly > 0 ? (
             <span
               className="whitespace-nowrap rounded bg-secondary/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
-              title="Сумма входных, кэшированных и выходных токенов за 7 дней"
+              title="Сумма входных, кэшированных и выходных токенов за текущий недельный цикл"
             >
               {tokLabel} ток
             </span>
@@ -436,23 +436,41 @@ function TierCard({
       <div className="space-y-1.5">
         <MetricBarRow
           label="5ч окно"
-          used={tier.fiveHourUsed}
-          limit={tier.fiveHourLimit}
-          percent={tier.fiveHourPercent}
-          exhausted={tier.fiveHourExhausted}
+          prompts={pool.fiveHourPrompts}
+          percent={pool.fiveHourPercent}
+          exhausted={pool.fiveHourExhausted}
+          disabled={pool.fiveHourDisabled}
           resetText={reset5h}
-          accent={tier.accent}
+          accent={pool.accent}
         />
         <MetricBarRow
           label="7 дней"
-          used={tier.weeklyUsed}
-          limit={tier.weeklyLimit}
-          percent={tier.weeklyPercent}
-          exhausted={tier.weeklyExhausted}
+          prompts={pool.weeklyPrompts}
+          percent={pool.weeklyPercent}
+          exhausted={pool.weeklyExhausted}
+          disabled={pool.weeklyDisabled}
           resetText={reset7d}
-          accent={tier.accent}
+          accent={pool.accent}
         />
       </div>
+
+      {pool.models.length > 1 ? (
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/50 pt-1.5 text-[10.5px] leading-none text-muted-foreground">
+          {pool.models.map((m) => (
+            <span key={m.id} className="flex items-center gap-1 whitespace-nowrap">
+              <span
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: ACCENT_COLORS[m.accent].dot }}
+              />
+              <span>{m.label}</span>
+              <span className="font-mono tabular-nums text-subtle-foreground">
+                {m.weeklyPrompts}
+                {m.weeklyTokens > 0 ? ` · ${formatCompactTokens(m.weeklyTokens)}` : ""}
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -466,27 +484,7 @@ function GeminiUsageDashboard({
 }) {
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
-  const { values: settings } = useSettings();
   const { state, report, nowMs, refresh, selectHost } = useSharedUsage();
-
-  const showZeroTiers = settings?.showZeroTiers === true;
-
-  const visibleTiers = useMemo(() => {
-    if (!report) return [];
-    return report.tiers.filter((t) => {
-      if (t.id === "antigravity") return false;
-      if (showZeroTiers) return true;
-      if (
-        t.weeklyUsed > 0 ||
-        t.fiveHourUsed > 0 ||
-        t.weeklyExhausted ||
-        t.fiveHourExhausted
-      ) {
-        return true;
-      }
-      return t.id === "carbon" || t.id === "neon";
-    });
-  }, [report, showZeroTiers]);
 
   return (
     <div className="flex min-h-0 flex-col text-foreground">
@@ -511,6 +509,14 @@ function GeminiUsageDashboard({
           <span className="whitespace-nowrap text-[13px] font-semibold">
             Лимиты Gemini
           </span>
+          {report?.source === "transcript" ? (
+            <span
+              className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground"
+              title="agy usage недоступен - показана оценка по локальным логам"
+            >
+              Оценка
+            </span>
+          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -586,12 +592,12 @@ function GeminiUsageDashboard({
 
         {!report ? (
           <div className="py-4 text-center text-xs text-muted-foreground">
-            Чтение транскриптов Gemini...
+            Загрузка лимитов...
           </div>
         ) : (
           <>
-            {visibleTiers.map((tier) => (
-              <TierCard key={tier.id} tier={tier} nowMs={nowMs} />
+            {report.pools.map((pool) => (
+              <PoolCard key={pool.id} pool={pool} nowMs={nowMs} />
             ))}
           </>
         )}
@@ -773,17 +779,11 @@ function UsageOverlayManager() {
     };
   }, [hud.open, pluginId]);
 
-  const sidebarTiers = useMemo(() => {
-    if (!report) return [];
-    const order = ["carbon", "neon", "claude"] as const;
-    return order
-      .map((id) => report.tiers.find((t) => t.id === id))
-      .filter((t): t is TierSnapshot => t !== undefined);
-  }, [report]);
+  const sidebarPools = report?.pools ?? [];
 
   return (
     <>
-      {stripEnabled && dockNode && report && sidebarTiers.length > 0
+      {stripEnabled && dockNode && report && sidebarPools.length > 0
         ? createPortal(
             <button
               type="button"
@@ -796,30 +796,41 @@ function UsageOverlayManager() {
                   : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
               )}
             >
-              {sidebarTiers.map((t) => {
-                const isExhausted = t.weeklyExhausted || t.fiveHourExhausted;
+              {sidebarPools.map((pool) => {
+                const isExhausted = pool.weeklyExhausted || pool.fiveHourExhausted;
+                const weeklyEffective = pool.weeklyExhausted ? 100 : pool.weeklyPercent;
+                const fiveHourEffective = pool.fiveHourDisabled
+                  ? 0
+                  : pool.fiveHourExhausted
+                    ? 100
+                    : pool.fiveHourPercent;
                 const p = isExhausted
                   ? 100
-                  : Math.min(100, Math.round(t.weeklyPercent));
+                  : Math.min(100, Math.round(weeklyEffective));
                 const weeklyWidthPct =
-                  t.weeklyPercent > 0
-                    ? Math.max(4, Math.min(100, t.weeklyPercent))
+                  weeklyEffective > 0
+                    ? Math.max(4, Math.min(100, weeklyEffective))
                     : 0;
                 const fiveHourWidthPct =
-                  t.fiveHourPercent > 0
-                    ? Math.max(4, Math.min(100, t.fiveHourPercent))
+                  fiveHourEffective > 0
+                    ? Math.max(4, Math.min(100, fiveHourEffective))
                     : 0;
-                const exhaustedReset = t.weeklyExhausted
-                  ? formatShortReset(t.weeklyResetsAt, nowMs)
-                  : t.fiveHourExhausted
-                    ? formatShortReset(t.fiveHourResetsAt, nowMs)
-                    : null;
-                const rowTitle = exhaustedReset
-                  ? `${t.title}: лимит исчерпан (сброс ${exhaustedReset}), 7д ${t.weeklyUsed}/${t.weeklyLimit}, 5ч ${t.fiveHourUsed}/${t.fiveHourLimit}`
-                  : `${t.title}: 7д ${t.weeklyUsed}/${t.weeklyLimit} (${Math.min(100, Math.round(t.weeklyPercent))}%), 5ч ${t.fiveHourUsed}/${t.fiveHourLimit} (${Math.min(100, Math.round(t.fiveHourPercent))}%)`;
+                const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
+                const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
+                const part7d = pool.weeklyExhausted
+                  ? `7д 100% (исчерпан${reset7d ? `, сброс ${reset7d}` : ""})`
+                  : `7д ${Math.min(100, Math.round(weeklyEffective))}%${reset7d ? ` (сброс ${reset7d})` : ""}`;
+                const part5h = pool.fiveHourDisabled
+                  ? "5ч не активно"
+                  : `5ч ${Math.min(100, Math.round(fiveHourEffective))}%${reset5h ? ` (сброс ${reset5h})` : ""}`;
+                const split =
+                  pool.models.length > 1
+                    ? ` - ${pool.models.map((m) => `${m.label}: ${m.weeklyPrompts}`).join(", ")}`
+                    : "";
+                const rowTitle = `${pool.title}: ${part7d}, ${part5h}${split}`;
                 return (
                   <div
-                    key={t.id}
+                    key={pool.id}
                     title={rowTitle}
                     className="flex w-full items-center gap-1.5 text-[10.5px] leading-none"
                   >
@@ -828,11 +839,11 @@ function UsageOverlayManager() {
                       style={{
                         backgroundColor: isExhausted
                           ? "#dc2626"
-                          : ACCENT_COLORS[t.accent].dot,
+                          : ACCENT_COLORS[pool.accent].dot,
                       }}
                     />
                     <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
-                      {shortTierLabel(t)}
+                      {pool.shortLabel}
                     </span>
                     <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-border/70">
                       {fiveHourWidthPct > 0 ? (
@@ -840,7 +851,7 @@ function UsageOverlayManager() {
                           className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
                           style={{
                             width: `${fiveHourWidthPct}%`,
-                            background: darkBarBackground(t.fiveHourPercent, t.accent),
+                            background: darkBarBackground(fiveHourEffective, pool.accent),
                           }}
                         />
                       ) : null}
@@ -849,7 +860,7 @@ function UsageOverlayManager() {
                           className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
                           style={{
                             width: `${weeklyWidthPct}%`,
-                            background: barBackground(t.weeklyPercent, t.accent),
+                            background: barBackground(weeklyEffective, pool.accent),
                           }}
                         />
                       ) : null}
@@ -948,9 +959,9 @@ export default definePluginApp((app) => {
 
   app.slots.settingsSection({
     id: "live-dashboard",
-    title: "Текущий расход по моделям",
+    title: "Текущий расход по пулам",
     description:
-      "Данные считаются локально по логам ~/.gemini/*/brain/*/.system_generated/logs/transcript.jsonl без вызовов agy usage и сетевых проверок региона.",
+      "Квоты берутся напрямую из agy usage --json, а разбивка по моделям и токенам - из локальных транскриптов (при недоступности agy автоматически включается локальная оценка).",
     component: SettingsUsageSection,
   });
 });

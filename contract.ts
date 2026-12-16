@@ -12,6 +12,12 @@ export const tierIdSchema = z.enum([
 ]);
 export type TierId = z.infer<typeof tierIdSchema>;
 
+export const poolIdSchema = z.enum(["gemini", "claude", "argon"]);
+export type PoolId = z.infer<typeof poolIdSchema>;
+
+export const usageSourceSchema = z.enum(["agy", "transcript"]);
+export type UsageSource = z.infer<typeof usageSourceSchema>;
+
 export const tierLimitsInputSchema = z.object({
   carbon5h: z.number().positive(),
   carbonDaily: z.number().positive(),
@@ -101,14 +107,48 @@ export const tierSnapshotSchema = z.object({
 });
 export type TierSnapshot = z.infer<typeof tierSnapshotSchema>;
 
+export const poolModelBreakdownSchema = z.object({
+  id: tierIdSchema,
+  label: z.string(),
+  accent: z.enum(["blue", "cyan", "teal", "indigo", "sky", "amber", "violet"]),
+  fiveHourPrompts: z.number().nonnegative(),
+  weeklyPrompts: z.number().nonnegative(),
+  fiveHourTokens: z.number().nonnegative(),
+  weeklyTokens: z.number().nonnegative(),
+});
+export type PoolModelBreakdown = z.infer<typeof poolModelBreakdownSchema>;
+
+export const poolSnapshotSchema = z.object({
+  id: poolIdSchema,
+  title: z.string(),
+  shortLabel: z.string(),
+  accent: z.enum(["blue", "cyan", "teal", "indigo", "sky", "amber", "violet"]),
+  source: usageSourceSchema,
+  fiveHourPercent: z.number().nonnegative(),
+  fiveHourResetsAt: z.string().nullable(),
+  fiveHourExhausted: z.boolean().default(false),
+  fiveHourDisabled: z.boolean().default(false),
+  fiveHourPrompts: z.number().nonnegative(),
+  weeklyPercent: z.number().nonnegative(),
+  weeklyResetsAt: z.string().nullable(),
+  weeklyExhausted: z.boolean().default(false),
+  weeklyDisabled: z.boolean().default(false),
+  weeklyPrompts: z.number().nonnegative(),
+  tokens: tokenTotalsSchema,
+  models: z.array(poolModelBreakdownSchema),
+});
+export type PoolSnapshot = z.infer<typeof poolSnapshotSchema>;
+
 export const hostUsageReportSchema = z.object({
   hostId: z.string(),
   hostName: z.string(),
   observedAt: z.number().int().nonnegative(),
   scannedFiles: z.number().int().nonnegative(),
+  source: usageSourceSchema,
   geminiMaxPercent: z.number().nonnegative(),
   agyMaxPercent: z.number().nonnegative(),
   primaryResetAt: z.string().nullable(),
+  pools: z.array(poolSnapshotSchema),
   tiers: z.array(tierSnapshotSchema),
 });
 export type HostUsageReport = z.infer<typeof hostUsageReportSchema>;
@@ -117,10 +157,13 @@ export const hostContract = defineRpcContract({
   collectUsage: {
     input: z.object({
       limits: tierLimitsInputSchema,
+      force: z.boolean().optional(),
     }),
     output: z.object({
       observedAt: z.number().int().nonnegative(),
       scannedFiles: z.number().int().nonnegative(),
+      source: usageSourceSchema,
+      pools: z.array(poolSnapshotSchema),
       tiers: z.array(tierSnapshotSchema),
     }),
     experimental_retryable: true,

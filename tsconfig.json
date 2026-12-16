@@ -23,6 +23,7 @@
   },
   "include": [
     "contract.ts",
+    "agy-usage.ts",
     "collector.ts",
     "host.ts",
     "server.ts",

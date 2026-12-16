@@ -1,12 +1,17 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { AgyUsageSnapshot } from "./agy-usage.ts";
 import {
   DEFAULT_TIER_LIMITS,
   type DailyBucket,
+  type PoolId,
+  type PoolModelBreakdown,
+  type PoolSnapshot,
   type TierId,
   type TierLimitsConfig,
   type TierSnapshot,
+  type UsageSource,
 } from "./contract.ts";
 
 export const FIVE_HOURS_MS = 5 * 3600 * 1000;
@@ -723,12 +728,179 @@ export function computeFixedWindow(
   return { startMs: windowStart, endMs: windowEnd };
 }
 
-type QuotaPoolKey = "gemini" | "claude" | "argon";
+type QuotaPoolKey = PoolId;
 
 function quotaPoolForTier(id: ModelTierId): QuotaPoolKey {
   if (id === "claude") return "claude";
   if (id === "argon") return "argon";
   return "gemini";
+}
+
+function shortModelBreakdownLabel(id: ModelTierId): string {
+  switch (id) {
+    case "carbon":
+      return "Carbon";
+    case "neon":
+      return "Neon";
+    case "hydrogen":
+      return "Hydrogen";
+    case "argon":
+      return "Argon";
+    case "flash":
+      return "Flash";
+    case "claude":
+      return "Opus";
+  }
+}
+
+const POOL_DEFAULT_META: Record<
+  PoolId,
+  { title: string; shortLabel: string; accent: TierSnapshot["accent"] }
+> = {
+  gemini: { title: "Gemini", shortLabel: "Gemini", accent: "blue" },
+  claude: { title: "Claude / GPT", shortLabel: "Opus", accent: "amber" },
+  argon: { title: "Gemini Argon", shortLabel: "Argon", accent: "indigo" },
+};
+
+function windowFromResetIso(
+  resetsAt: string | null | undefined,
+  durationMs: number,
+  nowMs: number,
+): { startMs: number; endMs: number } | null {
+  if (!resetsAt) return null;
+  const endMs = Date.parse(resetsAt);
+  if (!Number.isFinite(endMs) || endMs <= nowMs) return null;
+  return { startMs: endMs - durationMs, endMs };
+}
+
+function buildModelBreakdowns(
+  tiers: readonly TierSnapshot[],
+  poolId: PoolId,
+): {
+  fiveHourPrompts: number;
+  weeklyPrompts: number;
+  tokens: { fiveHour: number; today: number; weekly: number };
+  models: PoolModelBreakdown[];
+} {
+  let fiveHourPrompts = 0;
+  let weeklyPrompts = 0;
+  let tok5h = 0;
+  let tokToday = 0;
+  let tok7d = 0;
+  const models: PoolModelBreakdown[] = [];
+
+  for (const tier of tiers) {
+    if (tier.id === "antigravity") continue;
+    if (quotaPoolForTier(tier.id) !== poolId) continue;
+    fiveHourPrompts += tier.fiveHourUsed;
+    weeklyPrompts += tier.weeklyUsed;
+    tok5h += tier.tokens.fiveHour;
+    tokToday += tier.tokens.today;
+    tok7d += tier.tokens.weekly;
+    // Skip internal flash sub-worker tokens when there are zero Flash prompts.
+    if (tier.id === "flash" && tier.weeklyUsed === 0 && tier.fiveHourUsed === 0) {
+      continue;
+    }
+    if (tier.weeklyUsed > 0 || tier.fiveHourUsed > 0 || tier.tokens.weekly > 0) {
+      models.push({
+        id: tier.id,
+        label: shortModelBreakdownLabel(tier.id),
+        accent: tier.accent,
+        fiveHourPrompts: tier.fiveHourUsed,
+        weeklyPrompts: tier.weeklyUsed,
+        fiveHourTokens: tier.tokens.fiveHour,
+        weeklyTokens: tier.tokens.weekly,
+      });
+    }
+  }
+
+  return {
+    fiveHourPrompts,
+    weeklyPrompts,
+    tokens: { fiveHour: tok5h, today: tokToday, weekly: tok7d },
+    models,
+  };
+}
+
+export function buildPoolsFromTiers(
+  tiers: readonly TierSnapshot[],
+  agyUsage?: AgyUsageSnapshot | null,
+): PoolSnapshot[] {
+  if (agyUsage && agyUsage.groups.length > 0) {
+    return agyUsage.groups.map((group) => {
+      const defaults = POOL_DEFAULT_META[group.poolId];
+      const agg = buildModelBreakdowns(tiers, group.poolId);
+      const fiveHour = group.fiveHour;
+      const weekly = group.weekly;
+      return {
+        id: group.poolId,
+        title: group.title || defaults.title,
+        shortLabel: group.shortLabel || defaults.shortLabel,
+        accent: defaults.accent,
+        source: "agy" as const,
+        fiveHourPercent: fiveHour ? fiveHour.usedPercent : 0,
+        fiveHourResetsAt: fiveHour ? fiveHour.resetsAt : null,
+        fiveHourExhausted: fiveHour ? fiveHour.exhausted : false,
+        fiveHourDisabled: fiveHour ? fiveHour.disabled : false,
+        fiveHourPrompts: agg.fiveHourPrompts,
+        weeklyPercent: weekly ? weekly.usedPercent : 0,
+        weeklyResetsAt: weekly ? weekly.resetsAt : null,
+        weeklyExhausted: weekly ? weekly.exhausted : false,
+        weeklyDisabled: weekly ? weekly.disabled : false,
+        weeklyPrompts: agg.weeklyPrompts,
+        tokens: agg.tokens,
+        models: agg.models,
+      };
+    });
+  }
+
+  const pools: PoolSnapshot[] = [];
+  const order: PoolId[] = ["gemini", "claude", "argon"];
+  for (const poolId of order) {
+    const memberTiers = tiers.filter(
+      (t) => t.id !== "antigravity" && quotaPoolForTier(t.id) === poolId,
+    );
+    const agg = buildModelBreakdowns(tiers, poolId);
+    const anyExhausted5h = memberTiers.some((t) => t.fiveHourExhausted);
+    const anyExhausted7d = memberTiers.some((t) => t.weeklyExhausted);
+    const hasActivity =
+      agg.weeklyPrompts > 0 ||
+      agg.fiveHourPrompts > 0 ||
+      anyExhausted5h ||
+      anyExhausted7d;
+    if (poolId === "argon" && !hasActivity) continue;
+
+    const defaults = POOL_DEFAULT_META[poolId];
+    const sum5h = memberTiers.reduce((s, t) => s + t.fiveHourPercent, 0);
+    const sum7d = memberTiers.reduce((s, t) => s + t.weeklyPercent, 0);
+    const reset5h = memberTiers.find((t) => t.fiveHourResetsAt)?.fiveHourResetsAt ?? null;
+    const reset7d = memberTiers.find((t) => t.weeklyResetsAt)?.weeklyResetsAt ?? null;
+
+    pools.push({
+      id: poolId,
+      title: defaults.title,
+      shortLabel: defaults.shortLabel,
+      accent: defaults.accent,
+      source: "transcript",
+      fiveHourPercent: anyExhausted5h
+        ? 100
+        : Math.min(100, Math.round(sum5h * 10) / 10),
+      fiveHourResetsAt: reset5h,
+      fiveHourExhausted: anyExhausted5h,
+      fiveHourDisabled: false,
+      fiveHourPrompts: agg.fiveHourPrompts,
+      weeklyPercent: anyExhausted7d
+        ? 100
+        : Math.min(100, Math.round(sum7d * 10) / 10),
+      weeklyResetsAt: reset7d,
+      weeklyExhausted: anyExhausted7d,
+      weeklyDisabled: false,
+      weeklyPrompts: agg.weeklyPrompts,
+      tokens: agg.tokens,
+      models: agg.models,
+    });
+  }
+  return pools;
 }
 
 export function collectLocalGeminiUsage(options?: {
@@ -737,14 +909,21 @@ export function collectLocalGeminiUsage(options?: {
   limits?: Partial<TierLimitsConfig>;
   extraQuotaEvents?: readonly QuotaExhaustionEvent[];
   accountCutoffMs?: number | null;
+  agyUsage?: AgyUsageSnapshot | null;
 }): {
   observedAt: number;
   scannedFiles: number;
+  source: UsageSource;
+  pools: PoolSnapshot[];
   tiers: TierSnapshot[];
 } {
   const nowMs = options?.nowMs ?? Date.now();
   const home = options?.homeDir ?? homedir();
   const limits: TierLimitsConfig = { ...DEFAULT_TIER_LIMITS, ...options?.limits };
+  const agyUsage = options?.agyUsage ?? null;
+  const agyByPool = new Map(
+    (agyUsage?.groups ?? []).map((g) => [g.poolId, g] as const),
+  );
 
   const nowDate = new Date(nowMs);
   const todayStart = new Date(
@@ -869,15 +1048,30 @@ export function collectLocalGeminiUsage(options?: {
     }
   }
 
+  const resolvePoolWindow = (
+    poolId: QuotaPoolKey,
+    kind: "5h" | "weekly",
+  ): { startMs: number; endMs: number } | null => {
+    const durationMs = kind === "5h" ? FIVE_HOURS_MS : SEVEN_DAYS_MS;
+    const agyGroup = agyByPool.get(poolId);
+    if (agyGroup) {
+      const bucket = kind === "5h" ? agyGroup.fiveHour : agyGroup.weekly;
+      if (bucket?.disabled) return null;
+      const aligned = windowFromResetIso(bucket?.resetsAt, durationMs, nowMs);
+      if (aligned) return aligned;
+    }
+    return computeFixedWindow(poolPromptTs[poolId], durationMs, nowMs);
+  };
+
   const poolWindows5h: Record<QuotaPoolKey, { startMs: number; endMs: number } | null> = {
-    gemini: computeFixedWindow(poolPromptTs.gemini, FIVE_HOURS_MS, nowMs),
-    claude: computeFixedWindow(poolPromptTs.claude, FIVE_HOURS_MS, nowMs),
-    argon: computeFixedWindow(poolPromptTs.argon, FIVE_HOURS_MS, nowMs),
+    gemini: resolvePoolWindow("gemini", "5h"),
+    claude: resolvePoolWindow("claude", "5h"),
+    argon: resolvePoolWindow("argon", "5h"),
   };
   const poolWindows7d: Record<QuotaPoolKey, { startMs: number; endMs: number } | null> = {
-    gemini: computeFixedWindow(poolPromptTs.gemini, SEVEN_DAYS_MS, nowMs),
-    claude: computeFixedWindow(poolPromptTs.claude, SEVEN_DAYS_MS, nowMs),
-    argon: computeFixedWindow(poolPromptTs.argon, SEVEN_DAYS_MS, nowMs),
+    gemini: resolvePoolWindow("gemini", "weekly"),
+    claude: resolvePoolWindow("claude", "weekly"),
+    argon: resolvePoolWindow("argon", "weekly"),
   };
 
   const recordPrompt = (
@@ -1000,16 +1194,36 @@ export function collectLocalGeminiUsage(options?: {
     };
   });
 
-  const tiers = applyQuotaExhaustionToTiers(
-    baseTiers,
-    collectedQuotaEvents,
-    nowMs,
-    lastSuccessByTier,
-  );
+  const tiers =
+    agyUsage && agyUsage.groups.length > 0
+      ? baseTiers.map((tier) => {
+          if (tier.id === "antigravity") return tier;
+          const group = agyByPool.get(quotaPoolForTier(tier.id));
+          if (!group) return tier;
+          return {
+            ...tier,
+            fiveHourExhausted: group.fiveHour?.exhausted ?? false,
+            fiveHourResetsAt: group.fiveHour?.resetsAt ?? tier.fiveHourResetsAt,
+            weeklyExhausted: group.weekly?.exhausted ?? false,
+            weeklyResetsAt: group.weekly?.resetsAt ?? tier.weeklyResetsAt,
+          };
+        })
+      : applyQuotaExhaustionToTiers(
+          baseTiers,
+          collectedQuotaEvents,
+          nowMs,
+          lastSuccessByTier,
+        );
+
+  const source: UsageSource =
+    agyUsage && agyUsage.groups.length > 0 ? "agy" : "transcript";
+  const pools = buildPoolsFromTiers(tiers, agyUsage);
 
   return {
     observedAt: nowMs,
     scannedFiles: recent7dFileCount,
+    source,
+    pools,
     tiers,
   };
 }
