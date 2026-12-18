@@ -10,6 +10,14 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { HostUsageReport, PoolSnapshot, rpcContract, TierSnapshot } from "./server";
 import { Icon } from "@/components/ui/icon";
+import {
+  computeWindowPace,
+  formatPaceBudget,
+  formatPaceHeadroom,
+  formatPaceTooltip,
+  type PaceTier,
+  type WindowPace,
+} from "@/lib/pace";
 import { cn } from "@/lib/utils";
 
 const ACCENT_COLORS: Record<
@@ -76,6 +84,23 @@ function ringStrokeColor(percent: number, fallback: string): string {
   if (percent >= 90) return "#de5555";
   if (percent >= 75) return "#e8975f";
   return fallback;
+}
+
+const PACE_TIER_COLORS: Record<PaceTier, { marker: string; text: string }> = {
+  comfortable: { marker: "#22c55e", text: "#4ade80" },
+  onTrack: { marker: "#14b8a6", text: "#2dd4bf" },
+  warming: { marker: "#eab308", text: "#facc15" },
+  pressing: { marker: "#f97316", text: "#fb923c" },
+  critical: { marker: "#ef4444", text: "#f87171" },
+  runaway: { marker: "#a855f7", text: "#c084fc" },
+};
+
+function isUrgentPaceTier(tier: PaceTier | null): boolean {
+  return tier === "pressing" || tier === "critical" || tier === "runaway";
+}
+
+function isOverPaceTier(tier: PaceTier | null): boolean {
+  return tier === "critical" || tier === "runaway";
 }
 
 function formatShortReset(iso: string | null, nowMs: number): string | null {
@@ -305,6 +330,8 @@ function MetricBarRow({
   disabled = false,
   resetText,
   accent,
+  pace = null,
+  excludeWeekends = false,
 }: {
   label: string;
   prompts?: number;
@@ -313,14 +340,27 @@ function MetricBarRow({
   disabled?: boolean;
   resetText?: string | null;
   accent: TierSnapshot["accent"];
+  pace?: WindowPace | null;
+  excludeWeekends?: boolean;
 }) {
   const effectivePercent = disabled ? 0 : exhausted ? 100 : percent;
   const clamped = Math.min(100, Math.round(effectivePercent));
   const widthPct =
     effectivePercent > 0 ? Math.max(2.5, Math.min(100, effectivePercent)) : 0;
+  const showMarker =
+    !disabled && pace !== null && pace.targetPercent > 0 && pace.targetPercent < 100;
+  const markerLeft = pace ? Math.max(0.5, Math.min(99.5, pace.targetPercent)) : 0;
+  const paceTooltip =
+    !disabled && pace ? formatPaceTooltip(pace, excludeWeekends) : undefined;
+  const headroom = !disabled && !exhausted && pace ? formatPaceHeadroom(pace) : null;
+  const budgetText = !disabled && !exhausted && pace ? formatPaceBudget(pace) : null;
+  const urgentTextColor =
+    pace?.tier && isUrgentPaceTier(pace.tier)
+      ? PACE_TIER_COLORS[pace.tier].text
+      : undefined;
 
   return (
-    <div className="space-y-1">
+    <div className="space-y-1" title={paceTooltip}>
       <div className="flex items-center justify-between gap-2 text-[11px] leading-none">
         <div className="flex min-w-0 items-center gap-2">
           <span className="w-14 shrink-0 whitespace-nowrap font-medium text-muted-foreground">
@@ -360,22 +400,73 @@ function MetricBarRow({
           )}
         </div>
       </div>
-      <div
-        className={cn(
-          "h-1.5 w-full overflow-hidden rounded-full",
-          disabled ? "bg-border/40" : "bg-border/70",
-        )}
-      >
-        {widthPct > 0 ? (
-          <div
-            className="h-full rounded-full transition-[width] duration-300 ease-out"
+      <div className="relative flex h-2.5 items-center">
+        <div
+          className={cn(
+            "h-1.5 w-full overflow-hidden rounded-full",
+            disabled ? "bg-border/40" : "bg-border/70",
+          )}
+        >
+          {widthPct > 0 ? (
+            <div
+              className="h-full rounded-full transition-[width] duration-300 ease-out"
+              style={{
+                width: `${widthPct}%`,
+                background: barBackground(effectivePercent, accent),
+              }}
+            />
+          ) : null}
+        </div>
+        {showMarker && pace ? (
+          <span
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute top-0 h-2.5 w-[2.5px] -translate-x-1/2 rounded-full",
+              !pace.tier && "bg-foreground/55",
+            )}
             style={{
-              width: `${widthPct}%`,
-              background: barBackground(effectivePercent, accent),
+              left: `${markerLeft}%`,
+              backgroundColor: pace.tier
+                ? PACE_TIER_COLORS[pace.tier].marker
+                : undefined,
+              boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.45)",
             }}
           />
         ) : null}
       </div>
+      {headroom && budgetText && pace ? (
+        <div className="flex items-center justify-between gap-2 text-[10px] leading-none tabular-nums">
+          <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+            <span
+              className={cn(
+                headroom.ahead ? "font-medium" : "text-muted-foreground",
+              )}
+              style={
+                headroom.ahead
+                  ? { color: urgentTextColor ?? "#f87171" }
+                  : undefined
+              }
+            >
+              {headroom.text}
+            </span>
+            <span className="text-subtle-foreground/60">·</span>
+            <span className="text-foreground/85">{budgetText}</span>
+          </div>
+          {pace.projectedPercent !== null ? (
+            <span
+              className={cn(
+                "shrink-0 whitespace-nowrap",
+                isUrgentPaceTier(pace.tier)
+                  ? "font-medium"
+                  : "text-subtle-foreground",
+              )}
+              style={urgentTextColor ? { color: urgentTextColor } : undefined}
+            >
+              прогноз {pace.projectedPercent}%
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -383,9 +474,13 @@ function MetricBarRow({
 function PoolCard({
   pool,
   nowMs,
+  showPace,
+  excludeWeekends,
 }: {
   pool: PoolSnapshot;
   nowMs: number;
+  showPace: boolean;
+  excludeWeekends: boolean;
 }) {
   const maxPct = Math.max(
     pool.fiveHourDisabled ? 0 : pool.fiveHourPercent,
@@ -395,6 +490,27 @@ function PoolCard({
   const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
   const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
   const tokLabel = formatCompactTokens(pool.tokens.weekly);
+  const pace5h = showPace
+    ? computeWindowPace({
+        window: "five-hour",
+        usedPercent: pool.fiveHourPercent,
+        resetsAt: pool.fiveHourResetsAt,
+        exhausted: pool.fiveHourExhausted,
+        disabled: pool.fiveHourDisabled,
+        nowMs,
+      })
+    : null;
+  const pace7d = showPace
+    ? computeWindowPace({
+        window: "weekly",
+        usedPercent: pool.weeklyPercent,
+        resetsAt: pool.weeklyResetsAt,
+        exhausted: pool.weeklyExhausted,
+        disabled: pool.weeklyDisabled,
+        nowMs,
+        excludeWeekends,
+      })
+    : null;
 
   return (
     <div className="rounded-lg border border-border/80 bg-background/65 px-3 py-2.5">
@@ -433,7 +549,7 @@ function PoolCard({
         </div>
       </div>
 
-      <div className="space-y-1.5">
+      <div className="space-y-2.5">
         <MetricBarRow
           label="5ч окно"
           prompts={pool.fiveHourPrompts}
@@ -442,6 +558,7 @@ function PoolCard({
           disabled={pool.fiveHourDisabled}
           resetText={reset5h}
           accent={pool.accent}
+          pace={pace5h}
         />
         <MetricBarRow
           label="7 дней"
@@ -451,6 +568,8 @@ function PoolCard({
           disabled={pool.weeklyDisabled}
           resetText={reset7d}
           accent={pool.accent}
+          pace={pace7d}
+          excludeWeekends={excludeWeekends}
         />
       </div>
 
@@ -484,7 +603,10 @@ function GeminiUsageDashboard({
 }) {
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
+  const { values: settings } = useSettings();
   const { state, report, nowMs, refresh, selectHost } = useSharedUsage();
+  const showPace = settings?.showPace !== false;
+  const excludeWeekends = settings?.excludeWeekends === true;
 
   return (
     <div className="flex min-h-0 flex-col text-foreground">
@@ -597,7 +719,13 @@ function GeminiUsageDashboard({
         ) : (
           <>
             {report.pools.map((pool) => (
-              <PoolCard key={pool.id} pool={pool} nowMs={nowMs} />
+              <PoolCard
+                key={pool.id}
+                pool={pool}
+                nowMs={nowMs}
+                showPace={showPace}
+                excludeWeekends={excludeWeekends}
+              />
             ))}
           </>
         )}
@@ -634,6 +762,8 @@ function UsageOverlayManager() {
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const stripEnabled = settings?.showSidebarStrip !== false;
+  const showPace = settings?.showPace !== false;
+  const excludeWeekends = settings?.excludeWeekends === true;
 
   // Ensure floating portal root exists on document.body with plugin scoping attributes.
   useEffect(() => {
@@ -788,7 +918,11 @@ function UsageOverlayManager() {
             <button
               type="button"
               onClick={() => toggleHud("sidebar")}
-              title="Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
+              title={
+                showPace
+                  ? "Лимиты 7д (яркий) и 5ч (тёмный), риски - темп к 100% на сброс. Клик открывает подробности"
+                  : "Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
+              }
               className={cn(
                 "flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
                 hud.open
@@ -815,19 +949,67 @@ function UsageOverlayManager() {
                   fiveHourEffective > 0
                     ? Math.max(4, Math.min(100, fiveHourEffective))
                     : 0;
+                const pace7d = showPace
+                  ? computeWindowPace({
+                      window: "weekly",
+                      usedPercent: pool.weeklyPercent,
+                      resetsAt: pool.weeklyResetsAt,
+                      exhausted: pool.weeklyExhausted,
+                      disabled: pool.weeklyDisabled,
+                      nowMs,
+                      excludeWeekends,
+                    })
+                  : null;
+                const pace5h = showPace
+                  ? computeWindowPace({
+                      window: "five-hour",
+                      usedPercent: pool.fiveHourPercent,
+                      resetsAt: pool.fiveHourResetsAt,
+                      exhausted: pool.fiveHourExhausted,
+                      disabled: pool.fiveHourDisabled,
+                      nowMs,
+                    })
+                  : null;
                 const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
                 const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
+                const pace7dMeta =
+                  pace7d && !pool.weeklyExhausted
+                    ? `${formatPaceHeadroom(pace7d).text}, ${formatPaceBudget(pace7d)}`
+                    : null;
+                const pace5hMeta =
+                  pace5h && !pool.fiveHourExhausted
+                    ? `${formatPaceHeadroom(pace5h).text}, ${formatPaceBudget(pace5h)}`
+                    : null;
+                const details7d = [pace7dMeta, reset7d ? `сброс ${reset7d}` : null]
+                  .filter(Boolean)
+                  .join(", ");
+                const details5h = [pace5hMeta, reset5h ? `сброс ${reset5h}` : null]
+                  .filter(Boolean)
+                  .join(", ");
                 const part7d = pool.weeklyExhausted
                   ? `7д 100% (исчерпан${reset7d ? `, сброс ${reset7d}` : ""})`
-                  : `7д ${Math.min(100, Math.round(weeklyEffective))}%${reset7d ? ` (сброс ${reset7d})` : ""}`;
+                  : `7д ${Math.min(100, Math.round(weeklyEffective))}%${details7d ? ` (${details7d})` : ""}`;
                 const part5h = pool.fiveHourDisabled
                   ? "5ч не активно"
-                  : `5ч ${Math.min(100, Math.round(fiveHourEffective))}%${reset5h ? ` (сброс ${reset5h})` : ""}`;
+                  : pool.fiveHourExhausted
+                    ? `5ч 100% (исчерпан${reset5h ? `, сброс ${reset5h}` : ""})`
+                    : `5ч ${Math.min(100, Math.round(fiveHourEffective))}%${details5h ? ` (${details5h})` : ""}`;
                 const split =
                   pool.models.length > 1
                     ? ` - ${pool.models.map((m) => `${m.label}: ${m.weeklyPrompts}`).join(", ")}`
                     : "";
                 const rowTitle = `${pool.title}: ${part7d}, ${part5h}${split}`;
+                const showMarker7d =
+                  pace7d !== null &&
+                  !pool.weeklyExhausted &&
+                  pace7d.targetPercent > 0 &&
+                  pace7d.targetPercent < 100;
+                const showMarker5h =
+                  pace5h !== null &&
+                  !pool.fiveHourExhausted &&
+                  pace5h.targetPercent > 0 &&
+                  pace5h.targetPercent < 100;
+                const fiveHourOver = isOverPaceTier(pace5h?.tier ?? null);
                 return (
                   <div
                     key={pool.id}
@@ -845,22 +1027,61 @@ function UsageOverlayManager() {
                     <span className="w-11 shrink-0 whitespace-nowrap text-muted-foreground">
                       {pool.shortLabel}
                     </span>
-                    <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-border/70">
-                      {fiveHourWidthPct > 0 ? (
-                        <div
-                          className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                    <div className="relative flex h-2.5 flex-1 items-center">
+                      <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-border/70">
+                        {fiveHourWidthPct > 0 ? (
+                          <div
+                            className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                            style={{
+                              width: `${fiveHourWidthPct}%`,
+                              background: darkBarBackground(fiveHourEffective, pool.accent),
+                            }}
+                          />
+                        ) : null}
+                        {weeklyWidthPct > 0 ? (
+                          <div
+                            className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                            style={{
+                              width: `${weeklyWidthPct}%`,
+                              background: barBackground(weeklyEffective, pool.accent),
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                      {showMarker5h && pace5h ? (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "pointer-events-none absolute -translate-x-1/2 rounded-full",
+                            fiveHourOver
+                              ? "top-0 h-2.5 w-[2px]"
+                              : "top-[2px] h-1.5 w-[1.5px] opacity-75",
+                            !pace5h.tier && "bg-foreground/50",
+                          )}
                           style={{
-                            width: `${fiveHourWidthPct}%`,
-                            background: darkBarBackground(fiveHourEffective, pool.accent),
+                            left: `${Math.max(1, Math.min(99, pace5h.targetPercent))}%`,
+                            backgroundColor: pace5h.tier
+                              ? PACE_TIER_COLORS[pace5h.tier].marker
+                              : undefined,
+                            boxShadow: fiveHourOver
+                              ? "0 0 0 1px rgba(0, 0, 0, 0.45)"
+                              : undefined,
                           }}
                         />
                       ) : null}
-                      {weeklyWidthPct > 0 ? (
-                        <div
-                          className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out"
+                      {showMarker7d && pace7d ? (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "pointer-events-none absolute top-0 h-2.5 w-[2px] -translate-x-1/2 rounded-full",
+                            !pace7d.tier && "bg-foreground/60",
+                          )}
                           style={{
-                            width: `${weeklyWidthPct}%`,
-                            background: barBackground(weeklyEffective, pool.accent),
+                            left: `${Math.max(1, Math.min(99, pace7d.targetPercent))}%`,
+                            backgroundColor: pace7d.tier
+                              ? PACE_TIER_COLORS[pace7d.tier].marker
+                              : undefined,
+                            boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.45)",
                           }}
                         />
                       ) : null}
@@ -911,13 +1132,46 @@ function useHeaderBadgeData() {
   const { report, nowMs } = useSharedUsage();
   const show = settings?.showThreadHeader !== false;
   if (!show || !report) return null;
+  const showPace = settings?.showPace !== false;
+  const excludeWeekends = settings?.excludeWeekends === true;
   const reset = formatShortReset(report.primaryResetAt, nowMs);
   const pct = Math.max(report.geminiMaxPercent, report.agyMaxPercent);
+  const geminiPool = report.pools.find((p) => p.id === "gemini");
+  const paceBits: string[] = [];
+  if (showPace && geminiPool) {
+    const p5h = !geminiPool.fiveHourExhausted
+      ? computeWindowPace({
+          window: "five-hour",
+          usedPercent: geminiPool.fiveHourPercent,
+          resetsAt: geminiPool.fiveHourResetsAt,
+          exhausted: geminiPool.fiveHourExhausted,
+          disabled: geminiPool.fiveHourDisabled,
+          nowMs,
+        })
+      : null;
+    const p7d = !geminiPool.weeklyExhausted
+      ? computeWindowPace({
+          window: "weekly",
+          usedPercent: geminiPool.weeklyPercent,
+          resetsAt: geminiPool.weeklyResetsAt,
+          exhausted: geminiPool.weeklyExhausted,
+          disabled: geminiPool.weeklyDisabled,
+          nowMs,
+          excludeWeekends,
+        })
+      : null;
+    if (p5h) paceBits.push(`5ч: ${formatPaceHeadroom(p5h).text}, ${formatPaceBudget(p5h)}`);
+    if (p7d) paceBits.push(`7д: ${formatPaceHeadroom(p7d).text}, ${formatPaceBudget(p7d)}`);
+  }
+  const detail =
+    paceBits.length > 0
+      ? `Пик: ${pct}% · ${paceBits.join(" | ")}`
+      : `Пик по активным моделям: ${pct}% (клик открывает окно лимитов)`;
   return {
     label: reset
       ? `Gemini ${report.geminiMaxPercent}% · ${reset}`
       : `Gemini ${report.geminiMaxPercent}%`,
-    detail: `Пик по активным моделям: ${pct}% (клик открывает окно лимитов)`,
+    detail,
   };
 }
 

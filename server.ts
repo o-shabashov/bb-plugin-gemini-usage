@@ -26,6 +26,11 @@ import {
   type TierSnapshot,
   type UsageSource,
 } from "./contract.ts";
+import {
+  computeWindowPace,
+  formatPaceBudget,
+  formatPaceHeadroom,
+} from "./lib/pace.ts";
 
 export { rpcContract };
 export type { HostUsageReport, PoolSnapshot, TierSnapshot };
@@ -269,6 +274,20 @@ export default async function plugin(bb: BbPluginApi) {
       description:
         "Показывать компактную кнопку с процентом расхода в верхней панели открытого треда.",
       default: true,
+    },
+    showPace: {
+      type: "boolean",
+      label: "Показывать темп расхода (5ч и 7д)",
+      description:
+        "Рисовать маркер времени на шкалах, запас до ровного темпа и допустимый расход до сброса (%/ч и %/д).",
+      default: true,
+    },
+    excludeWeekends: {
+      type: "boolean",
+      label: "Исключать выходные из темпа 7д",
+      description:
+        "Ставить маркер темпа 7-дневного окна на паузу в субботу и воскресенье (для будничного графика).",
+      default: false,
     },
     showZeroTiers: {
       type: "boolean",
@@ -742,6 +761,41 @@ export default async function plugin(bb: BbPluginApi) {
         return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
       }
       const now = Date.now();
+      const vals = await settings.get();
+      const formatCliWindow = (
+        window: "five-hour" | "weekly",
+        percent: number,
+        resetsAt: string | null,
+        exhausted: boolean,
+        disabled: boolean,
+      ): string => {
+        if (disabled) return "не активно";
+        const pct = exhausted ? 100 : Math.min(100, Math.round(percent));
+        const meta: string[] = [];
+        if (vals.showPace && !exhausted) {
+          const pace = computeWindowPace({
+            window,
+            usedPercent: percent,
+            resetsAt,
+            exhausted,
+            disabled,
+            nowMs: now,
+            excludeWeekends: vals.excludeWeekends,
+          });
+          if (pace) {
+            meta.push(formatPaceHeadroom(pace).text);
+            meta.push(formatPaceBudget(pace));
+            if (pace.projectedPercent !== null && pace.projectedPercent > 100) {
+              meta.push(`прогноз ${pace.projectedPercent}%`);
+            }
+          }
+        }
+        if (resetsAt) {
+          meta.push(`сброс ${formatResetCountdown(resetsAt, now)}`);
+        }
+        return meta.length > 0 ? `${pct}% (${meta.join(", ")})` : `${pct}%`;
+      };
+
       const lines: string[] = [];
       for (const report of result.hosts) {
         const srcTag = report.source === "agy" ? "agy usage" : "оценка по логам";
@@ -749,12 +803,20 @@ export default async function plugin(bb: BbPluginApi) {
           `${report.hostName} (${srcTag}, ${report.scannedFiles} сессий за 7д): Gemini ${report.geminiMaxPercent}%, пик ${report.agyMaxPercent}%`,
         );
         for (const p of report.pools) {
-          const pct5h = p.fiveHourDisabled
-            ? "не активно"
-            : `${p.fiveHourExhausted ? 100 : Math.min(100, Math.round(p.fiveHourPercent))}%${p.fiveHourResetsAt ? ` (сброс ${formatResetCountdown(p.fiveHourResetsAt, now)})` : ""}`;
-          const pct7d = p.weeklyDisabled
-            ? "не активно"
-            : `${p.weeklyExhausted ? 100 : Math.min(100, Math.round(p.weeklyPercent))}%${p.weeklyResetsAt ? ` (сброс ${formatResetCountdown(p.weeklyResetsAt, now)})` : ""}`;
+          const pct5h = formatCliWindow(
+            "five-hour",
+            p.fiveHourPercent,
+            p.fiveHourResetsAt,
+            p.fiveHourExhausted,
+            p.fiveHourDisabled,
+          );
+          const pct7d = formatCliWindow(
+            "weekly",
+            p.weeklyPercent,
+            p.weeklyResetsAt,
+            p.weeklyExhausted,
+            p.weeklyDisabled,
+          );
           const breakdown =
             p.models.length > 0
               ? ` | ${p.models.map((m) => `${m.label}: ${m.weeklyPrompts}`).join(", ")}`

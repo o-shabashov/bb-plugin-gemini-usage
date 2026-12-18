@@ -5,7 +5,7 @@ description: Inspect local Gemini and Antigravity 5h, daily, and 7-day request a
 
 # Gemini Usage
 
-Плагин считает расход запросов и токенов по моделям (`Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini Hydrogen`, `Gemini Argon`, `Gemini Flash`, `Claude Opus`, `Antigravity`) напрямую из локальных файлов `~/.gemini/*/brain/*/.system_generated/logs/transcript.jsonl` без сетевых запросов и вызовов `agy usage`.
+Плагин показывает квоты пулов (`Gemini`, `Claude / GPT`, `Gemini Argon`) из `agy usage --json` с автоматическим фолбэком на локальные транскрипты `~/.gemini/*/brain/*/.system_generated/logs/transcript.jsonl`, а также считает темп расхода для 5-часового и 7-дневного окон (маркер времени на шкале, запас/опережение относительно ровного темпа, допустимый бюджет до 100% к моменту сброса в `%/ч` и `%/д` и прогноз к сбросу).
 
 ## CLI
 
@@ -15,6 +15,6 @@ bb gemini-usage [--refresh] [--json]
 
 ## Интерфейс в BB
 
-- Компактная полоска с двумя круговыми шкалами над футером сайдбара (открывает полную карточку по клику).
-- Кнопка `Лимиты Gemini` в футере сайдбара и индикатор в шапке открытого треда.
-- Настройка лимитов 5ч / день / 7 дней и переключателей отображения: `Settings -> Installed plugins -> Gemini Usage`.
+- Компактная полоска над футером сайдбара с барами 7д (яркий) / 5ч (тёмный) и рисками темпа (клик открывает полную карточку).
+- Полная карточка по клику, кнопка `Лимиты Gemini` в футере сайдбара и индикатор в шапке открытого треда.
+- Настройки отображения, темпа (`showPace`, `excludeWeekends`) и фолбэк-лимитов: `Settings -> Installed plugins -> Gemini Usage`.
