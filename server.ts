@@ -277,9 +277,9 @@ export default async function plugin(bb: BbPluginApi) {
     },
     showPace: {
       type: "boolean",
-      label: "Показывать темп расхода (5ч и 7д)",
+      label: "Показывать темп расхода (7д)",
       description:
-        "Рисовать маркер времени на шкалах, запас до ровного темпа и допустимый расход до сброса (%/ч и %/д).",
+        "Рисовать маркер времени на шкале 7д, запас до ровного темпа и допустимый расход до сброса (%/д и %/ч).",
       default: true,
     },
     excludeWeekends: {
@@ -772,7 +772,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (disabled) return "не активно";
         const pct = exhausted ? 100 : Math.min(100, Math.round(percent));
         const meta: string[] = [];
-        if (vals.showPace && !exhausted) {
+        if (window === "weekly" && vals.showPace && !exhausted) {
           const pace = computeWindowPace({
             window,
             usedPercent: percent,

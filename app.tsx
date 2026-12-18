@@ -99,10 +99,6 @@ function isUrgentPaceTier(tier: PaceTier | null): boolean {
   return tier === "pressing" || tier === "critical" || tier === "runaway";
 }
 
-function isOverPaceTier(tier: PaceTier | null): boolean {
-  return tier === "critical" || tier === "runaway";
-}
-
 function formatShortReset(iso: string | null, nowMs: number): string | null {
   if (!iso) return null;
   const target = Date.parse(iso);
@@ -490,16 +486,6 @@ function PoolCard({
   const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
   const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
   const tokLabel = formatCompactTokens(pool.tokens.weekly);
-  const pace5h = showPace
-    ? computeWindowPace({
-        window: "five-hour",
-        usedPercent: pool.fiveHourPercent,
-        resetsAt: pool.fiveHourResetsAt,
-        exhausted: pool.fiveHourExhausted,
-        disabled: pool.fiveHourDisabled,
-        nowMs,
-      })
-    : null;
   const pace7d = showPace
     ? computeWindowPace({
         window: "weekly",
@@ -558,7 +544,6 @@ function PoolCard({
           disabled={pool.fiveHourDisabled}
           resetText={reset5h}
           accent={pool.accent}
-          pace={pace5h}
         />
         <MetricBarRow
           label="7 дней"
@@ -920,7 +905,7 @@ function UsageOverlayManager() {
               onClick={() => toggleHud("sidebar")}
               title={
                 showPace
-                  ? "Лимиты 7д (яркий) и 5ч (тёмный), риски - темп к 100% на сброс. Клик открывает подробности"
+                  ? "Лимиты 7д (яркий) и 5ч (тёмный), риска - темп 7д к 100% на сброс. Клик открывает подробности"
                   : "Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
               }
               className={cn(
@@ -960,30 +945,13 @@ function UsageOverlayManager() {
                       excludeWeekends,
                     })
                   : null;
-                const pace5h = showPace
-                  ? computeWindowPace({
-                      window: "five-hour",
-                      usedPercent: pool.fiveHourPercent,
-                      resetsAt: pool.fiveHourResetsAt,
-                      exhausted: pool.fiveHourExhausted,
-                      disabled: pool.fiveHourDisabled,
-                      nowMs,
-                    })
-                  : null;
                 const reset7d = formatShortReset(pool.weeklyResetsAt, nowMs);
                 const reset5h = formatShortReset(pool.fiveHourResetsAt, nowMs);
                 const pace7dMeta =
                   pace7d && !pool.weeklyExhausted
                     ? `${formatPaceHeadroom(pace7d).text}, ${formatPaceBudget(pace7d)}`
                     : null;
-                const pace5hMeta =
-                  pace5h && !pool.fiveHourExhausted
-                    ? `${formatPaceHeadroom(pace5h).text}, ${formatPaceBudget(pace5h)}`
-                    : null;
                 const details7d = [pace7dMeta, reset7d ? `сброс ${reset7d}` : null]
-                  .filter(Boolean)
-                  .join(", ");
-                const details5h = [pace5hMeta, reset5h ? `сброс ${reset5h}` : null]
                   .filter(Boolean)
                   .join(", ");
                 const part7d = pool.weeklyExhausted
@@ -993,7 +961,7 @@ function UsageOverlayManager() {
                   ? "5ч не активно"
                   : pool.fiveHourExhausted
                     ? `5ч 100% (исчерпан${reset5h ? `, сброс ${reset5h}` : ""})`
-                    : `5ч ${Math.min(100, Math.round(fiveHourEffective))}%${details5h ? ` (${details5h})` : ""}`;
+                    : `5ч ${Math.min(100, Math.round(fiveHourEffective))}%${reset5h ? ` (сброс ${reset5h})` : ""}`;
                 const split =
                   pool.models.length > 1
                     ? ` - ${pool.models.map((m) => `${m.label}: ${m.weeklyPrompts}`).join(", ")}`
@@ -1004,12 +972,6 @@ function UsageOverlayManager() {
                   !pool.weeklyExhausted &&
                   pace7d.targetPercent > 0 &&
                   pace7d.targetPercent < 100;
-                const showMarker5h =
-                  pace5h !== null &&
-                  !pool.fiveHourExhausted &&
-                  pace5h.targetPercent > 0 &&
-                  pace5h.targetPercent < 100;
-                const fiveHourOver = isOverPaceTier(pace5h?.tier ?? null);
                 return (
                   <div
                     key={pool.id}
@@ -1048,27 +1010,6 @@ function UsageOverlayManager() {
                           />
                         ) : null}
                       </div>
-                      {showMarker5h && pace5h ? (
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "pointer-events-none absolute -translate-x-1/2 rounded-full",
-                            fiveHourOver
-                              ? "top-0 h-2.5 w-[2px]"
-                              : "top-[2px] h-1.5 w-[1.5px] opacity-75",
-                            !pace5h.tier && "bg-foreground/50",
-                          )}
-                          style={{
-                            left: `${Math.max(1, Math.min(99, pace5h.targetPercent))}%`,
-                            backgroundColor: pace5h.tier
-                              ? PACE_TIER_COLORS[pace5h.tier].marker
-                              : undefined,
-                            boxShadow: fiveHourOver
-                              ? "0 0 0 1px rgba(0, 0, 0, 0.45)"
-                              : undefined,
-                          }}
-                        />
-                      ) : null}
                       {showMarker7d && pace7d ? (
                         <span
                           aria-hidden="true"
@@ -1139,16 +1080,6 @@ function useHeaderBadgeData() {
   const geminiPool = report.pools.find((p) => p.id === "gemini");
   const paceBits: string[] = [];
   if (showPace && geminiPool) {
-    const p5h = !geminiPool.fiveHourExhausted
-      ? computeWindowPace({
-          window: "five-hour",
-          usedPercent: geminiPool.fiveHourPercent,
-          resetsAt: geminiPool.fiveHourResetsAt,
-          exhausted: geminiPool.fiveHourExhausted,
-          disabled: geminiPool.fiveHourDisabled,
-          nowMs,
-        })
-      : null;
     const p7d = !geminiPool.weeklyExhausted
       ? computeWindowPace({
           window: "weekly",
@@ -1160,7 +1091,6 @@ function useHeaderBadgeData() {
           excludeWeekends,
         })
       : null;
-    if (p5h) paceBits.push(`5ч: ${formatPaceHeadroom(p5h).text}, ${formatPaceBudget(p5h)}`);
     if (p7d) paceBits.push(`7д: ${formatPaceHeadroom(p7d).text}, ${formatPaceBudget(p7d)}`);
   }
   const detail =
