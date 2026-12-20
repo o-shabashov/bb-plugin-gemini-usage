@@ -616,14 +616,6 @@ function GeminiUsageDashboard({
           <span className="whitespace-nowrap text-[13px] font-semibold">
             Лимиты Gemini
           </span>
-          {report?.source === "transcript" ? (
-            <span
-              className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground"
-              title="agy usage недоступен - показана оценка по локальным логам"
-            >
-              Оценка
-            </span>
-          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -698,8 +690,17 @@ function GeminiUsageDashboard({
         ) : null}
 
         {!report ? (
-          <div className="py-4 text-center text-xs text-muted-foreground">
-            Загрузка лимитов...
+          state.error ? null : (
+            <div className="py-4 text-center text-xs text-muted-foreground">
+              Загрузка лимитов...
+            </div>
+          )
+        ) : report.error ? (
+          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+            <div className="font-medium">Нет данных от agy usage</div>
+            <p className="mt-1 text-[11px] leading-relaxed text-destructive/90">
+              {report.error}
+            </p>
           </div>
         ) : (
           <>
@@ -733,7 +734,7 @@ const FLOATING_PORTAL_ID = "bb-gemini-usage-floating-portal";
 function UsageOverlayManager() {
   const pluginId = experimental_usePluginId();
   const { values: settings } = useSettings();
-  const { report, nowMs } = useSharedUsage();
+  const { state, report, nowMs } = useSharedUsage();
   const hud = useHudOpen();
 
   const [dockNode, setDockNode] = useState<HTMLElement | null>(null);
@@ -895,27 +896,49 @@ function UsageOverlayManager() {
   }, [hud.open, pluginId]);
 
   const sidebarPools = report?.pools ?? [];
+  const sidebarError = state.error ?? report?.error ?? null;
+  const showSidebarButton =
+    stripEnabled &&
+    dockNode &&
+    (Boolean(sidebarError) || (report && sidebarPools.length > 0));
 
   return (
     <>
-      {stripEnabled && dockNode && report && sidebarPools.length > 0
+      {showSidebarButton && dockNode
         ? createPortal(
             <button
               type="button"
               onClick={() => toggleHud("sidebar")}
               title={
-                showPace
-                  ? "Лимиты 7д (яркий) и 5ч (тёмный), риска - темп 7д к 100% на сброс. Клик открывает подробности"
-                  : "Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
+                sidebarError
+                  ? `Ошибка agy usage --json: ${sidebarError}`
+                  : showPace
+                    ? "Лимиты 7д (яркий) и 5ч (тёмный), риска - темп 7д к 100% на сброс. Клик открывает подробности"
+                    : "Лимиты 7д (яркий) и 5ч (тёмный) - клик открывает подробности"
               }
               className={cn(
                 "flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
-                hud.open
-                  ? "border-primary/50 bg-sidebar-accent text-sidebar-foreground"
-                  : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
+                sidebarError
+                  ? "border-destructive/40 bg-destructive/10 text-sidebar-foreground hover:bg-destructive/15"
+                  : hud.open
+                    ? "border-primary/50 bg-sidebar-accent text-sidebar-foreground"
+                    : "border-sidebar-border bg-sidebar-accent/35 text-sidebar-foreground hover:bg-sidebar-accent/70",
               )}
             >
-              {sidebarPools.map((pool) => {
+              {sidebarError ? (
+                <div className="flex w-full items-center justify-between gap-1.5 text-[10.5px] leading-none">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                    <span className="whitespace-nowrap text-muted-foreground">
+                      Gemini
+                    </span>
+                  </span>
+                  <span className="truncate font-medium text-destructive">
+                    Ошибка agy
+                  </span>
+                </div>
+              ) : (
+                sidebarPools.map((pool) => {
                 const isExhausted = pool.weeklyExhausted || pool.fiveHourExhausted;
                 const weeklyEffective = pool.weeklyExhausted ? 100 : pool.weeklyPercent;
                 const fiveHourEffective = pool.fiveHourDisabled
@@ -1041,7 +1064,8 @@ function UsageOverlayManager() {
                     </span>
                   </div>
                 );
-              })}
+              })
+              )}
             </button>,
             dockNode,
           )
@@ -1070,9 +1094,17 @@ function UsageOverlayManager() {
 
 function useHeaderBadgeData() {
   const { values: settings } = useSettings();
-  const { report, nowMs } = useSharedUsage();
+  const { state, report, nowMs } = useSharedUsage();
   const show = settings?.showThreadHeader !== false;
-  if (!show || !report) return null;
+  if (!show) return null;
+  const err = state.error ?? report?.error ?? null;
+  if (err) {
+    return {
+      label: "Gemini · ошибка",
+      detail: err,
+    };
+  }
+  if (!report) return null;
   const showPace = settings?.showPace !== false;
   const excludeWeekends = settings?.excludeWeekends === true;
   const reset = formatShortReset(report.primaryResetAt, nowMs);
@@ -1145,7 +1177,7 @@ export default definePluginApp((app) => {
     id: "live-dashboard",
     title: "Текущий расход по пулам",
     description:
-      "Квоты берутся напрямую из agy usage --json, а разбивка по моделям и токенам - из локальных транскриптов (при недоступности agy автоматически включается локальная оценка).",
+      "Квоты берутся напрямую из agy usage --json, а разбивка по моделям и токенам - из локальных транскриптов. Если agy usage --json не вернул данные, показывается ошибка.",
     component: SettingsUsageSection,
   });
 });

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseAgyUsageOutput } from "./agy-usage.ts";
+import { parseAgyUsageOutput, parseAgyUsageResult } from "./agy-usage.ts";
 import {
   FIVE_HOURS_MS,
   SEVEN_DAYS_MS,
@@ -429,4 +429,33 @@ test("parses agy usage --json and drives pool quotas with transcript model break
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("parseAgyUsageResult returns explicit error when agy usage --json returns no usable data", () => {
+  const empty = parseAgyUsageResult("   ");
+  assert.equal(empty.ok, false);
+  assert.match(empty.error, /пустой ответ/);
+
+  const badJson = parseAgyUsageResult("not json");
+  assert.equal(badJson.ok, false);
+  assert.match(badJson.error, /некорректный JSON/);
+
+  const errStatus = parseAgyUsageResult(
+    JSON.stringify({
+      status: "ERROR",
+      error: { message: "Not authenticated" },
+      command: { name: "usage", data: { groups: [] } },
+    }),
+  );
+  assert.equal(errStatus.ok, false);
+  assert.match(errStatus.error, /Not authenticated/);
+
+  const noGroups = parseAgyUsageResult(
+    JSON.stringify({
+      status: "SUCCESS",
+      command: { name: "usage", data: { groups: [] } },
+    }),
+  );
+  assert.equal(noGroups.ok, false);
+  assert.match(noGroups.error, /ни по одному пулу/);
 });

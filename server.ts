@@ -4,10 +4,8 @@ import {
   type PluginTurnFailedEvent,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { fetchAgyUsage } from "./agy-usage.ts";
+import { fetchAgyUsageResult } from "./agy-usage.ts";
 import {
-  applyQuotaExhaustionToTiers,
-  buildPoolsFromTiers,
   classifyModelTier,
   classifyQuotaWindow,
   collectLocalGeminiUsage,
@@ -170,6 +168,27 @@ function extractRateLimitFailureWindow(
   };
 }
 
+function buildErrorReport(
+  hostId: string,
+  hostName: string,
+  error: string,
+  observedAt = Date.now(),
+): HostUsageReport {
+  return {
+    hostId,
+    hostName,
+    observedAt,
+    scannedFiles: 0,
+    source: "agy",
+    error,
+    geminiMaxPercent: 0,
+    agyMaxPercent: 0,
+    primaryResetAt: null,
+    pools: [],
+    tiers: [],
+  };
+}
+
 function summarizeReport(
   hostId: string,
   hostName: string,
@@ -177,32 +196,17 @@ function summarizeReport(
     observedAt: number;
     scannedFiles: number;
     source: UsageSource;
+    error?: string | null;
     pools: PoolSnapshot[];
     tiers: TierSnapshot[];
   },
-  extraEvents: readonly QuotaExhaustionEvent[],
 ): HostUsageReport {
-  let tiers = raw.tiers;
-  let pools = raw.pools;
-
-  // Apply persisted 429 blocks only in transcript fallback mode; live agy usage is authoritative.
-  if (raw.source === "transcript" && extraEvents.length > 0) {
-    const lastSuccessByTier = new Map<ModelTierId, number>();
-    for (const t of raw.tiers) {
-      if (t.id === "antigravity" || !t.lastActiveAt) continue;
-      const ms = Date.parse(t.lastActiveAt);
-      if (Number.isFinite(ms) && ms > 0) {
-        lastSuccessByTier.set(t.id, ms);
-      }
-    }
-    tiers = applyQuotaExhaustionToTiers(
-      raw.tiers,
-      extraEvents,
-      raw.observedAt,
-      lastSuccessByTier,
-    );
-    pools = buildPoolsFromTiers(tiers, null);
+  if (raw.error) {
+    return buildErrorReport(hostId, hostName, raw.error, raw.observedAt);
   }
+
+  const tiers = raw.tiers;
+  const pools = raw.pools;
 
   const geminiPool = pools.find((p) => p.id === "gemini");
   const geminiMax = geminiPool ? maxPoolExhaustion(geminiPool) : 0;
@@ -226,6 +230,7 @@ function summarizeReport(
     observedAt: raw.observedAt,
     scannedFiles: raw.scannedFiles,
     source: raw.source,
+    error: null,
     geminiMaxPercent: geminiMax,
     agyMaxPercent: peakAcrossAll,
     primaryResetAt,
@@ -480,6 +485,26 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  async function collectDirectlyViaAgy(
+    hostId: string,
+    hostName: string,
+    limits: TierLimitsConfig,
+    force: boolean,
+  ): Promise<HostUsageReport> {
+    const agyResult = await fetchAgyUsageResult({ force });
+    if (!agyResult.ok) {
+      cache.delete(hostId);
+      return buildErrorReport(hostId, hostName, agyResult.error);
+    }
+    const raw = collectLocalGeminiUsage({
+      limits,
+      agyUsage: agyResult.snapshot,
+    });
+    const report = summarizeReport(hostId, hostName, raw);
+    cache.set(hostId, report);
+    return report;
+  }
+
   async function collectForHost(
     hostId: string,
     hostName: string,
@@ -487,34 +512,33 @@ export default async function plugin(bb: BbPluginApi) {
     isPrimaryLocal: boolean,
   ): Promise<HostUsageReport> {
     const cached = cache.get(hostId);
-    if (!force && cached && Date.now() - cached.observedAt < CACHE_TTL_MS) {
+    if (!force && cached && !cached.error && Date.now() - cached.observedAt < CACHE_TTL_MS) {
       return cached;
     }
     const limits = await currentLimits();
-    const extraEvents = blocksForHost(hostId, Date.now());
     try {
       const raw = await hostClient.call(
         "collectUsage",
         { limits, force },
         { hostId, signal: AbortSignal.timeout(HOST_RPC_TIMEOUT_MS) },
       );
-      const report = summarizeReport(hostId, hostName, raw, extraEvents);
-      cache.set(hostId, report);
+      const report = summarizeReport(hostId, hostName, raw);
+      if (report.error) {
+        cache.delete(hostId);
+      } else {
+        cache.set(hostId, report);
+      }
       return report;
     } catch (error) {
       if (isPrimaryLocal) {
-        const agyUsage = await fetchAgyUsage({ force });
-        const raw = collectLocalGeminiUsage({
-          limits,
-          extraQuotaEvents: extraEvents,
-          agyUsage,
-        });
-        const report = summarizeReport(hostId, hostName, raw, extraEvents);
-        cache.set(hostId, report);
-        return report;
+        return collectDirectlyViaAgy(hostId, hostName, limits, force);
       }
-      if (cached) return cached;
-      throw error;
+      cache.delete(hostId);
+      const message =
+        error instanceof Error && error.message.trim().length > 0
+          ? `Ошибка опроса хоста ${hostName}: ${error.message}`
+          : `Не удалось получить данные agy usage --json с хоста ${hostName}`;
+      return buildErrorReport(hostId, hostName, message);
     }
   }
 
@@ -534,15 +558,12 @@ export default async function plugin(bb: BbPluginApi) {
     const primaryId = sysConfig?.primaryHostId ?? rawHosts[0]?.id ?? "local";
     if (rawHosts.length === 0) {
       const limits = await currentLimits();
-      const extraEvents = blocksForHost("local", Date.now());
-      const agyUsage = await fetchAgyUsage({ force });
-      const localReport = summarizeReport(
+      const localReport = await collectDirectlyViaAgy(
         "local",
         "Локальный мак",
-        collectLocalGeminiUsage({ limits, extraQuotaEvents: extraEvents, agyUsage }),
-        extraEvents,
+        limits,
+        force,
       );
-      cache.set("local", localReport);
       return { hosts: [localReport], selectedHostId: "local" };
     }
 
@@ -551,8 +572,18 @@ export default async function plugin(bb: BbPluginApi) {
       rawHosts.map((h) => collectForHost(h.id, h.name, force, h.id === primaryId)),
     );
     const reports: HostUsageReport[] = [];
-    for (const item of settled) {
-      if (item.status === "fulfilled") reports.push(item.value);
+    for (let i = 0; i < settled.length; i += 1) {
+      const item = settled[i]!;
+      const host = rawHosts[i]!;
+      if (item.status === "fulfilled") {
+        reports.push(item.value);
+      } else {
+        const errMsg =
+          item.reason instanceof Error && item.reason.message.trim().length > 0
+            ? item.reason.message
+            : "Не удалось получить данные из agy usage --json";
+        reports.push(buildErrorReport(host.id, host.name, errMsg));
+      }
     }
 
     const requested = options?.hostId ?? null;
@@ -681,6 +712,19 @@ export default async function plugin(bb: BbPluginApi) {
         const isPrimary = host.id === (sysConfig?.primaryHostId ?? host.id);
         try {
           const report = await collectForHost(host.id, host.name, refresh, isPrimary);
+          if (report.error) {
+            return {
+              accountKey: `antigravity-usage:${host.id}`,
+              observedAt: report.observedAt,
+              usage: {
+                status: "error" as const,
+                plan: null,
+                accountEmail: null,
+                planLabel: "Antigravity",
+                message: report.error,
+              },
+            };
+          }
           const windows = [];
           for (const pool of report.pools) {
             if (!pool.fiveHourDisabled) {
@@ -717,20 +761,20 @@ export default async function plugin(bb: BbPluginApi) {
               status: "ok" as const,
               plan: null,
               accountEmail: null,
-              planLabel: report.source === "agy" ? "Antigravity" : "Transcript",
+              planLabel: "Antigravity",
               windows,
             },
           };
         } catch (error) {
           return {
-            accountKey: `local-transcript:${host.id}`,
+            accountKey: `antigravity-usage:${host.id}`,
             observedAt: null,
             usage: {
               status: "error" as const,
               plan: null,
               accountEmail: null,
-              planLabel: null,
-              message: error instanceof Error ? error.message : "Не удалось прочитать логи.",
+              planLabel: "Antigravity",
+              message: error instanceof Error ? error.message : "Не удалось получить данные из agy usage --json.",
             },
           };
         }
@@ -757,8 +801,9 @@ export default async function plugin(bb: BbPluginApi) {
       const json = argv.includes("--json");
       const force = argv.includes("--refresh");
       const result = await readAllHosts({ force });
+      const hasError = result.hosts.some((h) => Boolean(h.error));
       if (json) {
-        return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
+        return { exitCode: hasError ? 1 : 0, stdout: JSON.stringify(result, null, 2) };
       }
       const now = Date.now();
       const vals = await settings.get();
@@ -798,9 +843,12 @@ export default async function plugin(bb: BbPluginApi) {
 
       const lines: string[] = [];
       for (const report of result.hosts) {
-        const srcTag = report.source === "agy" ? "agy usage" : "оценка по логам";
+        if (report.error) {
+          lines.push(`${report.hostName}: ошибка - ${report.error}`);
+          continue;
+        }
         lines.push(
-          `${report.hostName} (${srcTag}, ${report.scannedFiles} сессий за 7д): Gemini ${report.geminiMaxPercent}%, пик ${report.agyMaxPercent}%`,
+          `${report.hostName} (agy usage, ${report.scannedFiles} сессий за 7д): Gemini ${report.geminiMaxPercent}%, пик ${report.agyMaxPercent}%`,
         );
         for (const p of report.pools) {
           const pct5h = formatCliWindow(
@@ -827,7 +875,7 @@ export default async function plugin(bb: BbPluginApi) {
           );
         }
       }
-      return { exitCode: 0, stdout: lines.join("\n") };
+      return { exitCode: hasError ? 1 : 0, stdout: lines.join("\n") };
     },
   });
 

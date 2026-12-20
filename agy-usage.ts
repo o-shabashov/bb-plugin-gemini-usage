@@ -10,7 +10,6 @@ const execFileAsync = promisify(execFile);
 
 const AGY_EXEC_TIMEOUT_MS = 15_000;
 const AGY_CACHE_TTL_MS = 30_000;
-const AGY_STALE_FALLBACK_MS = 10 * 60_000;
 
 const agyBucketSchema = z
   .object({
@@ -71,6 +70,10 @@ export interface AgyUsageSnapshot {
   fetchedAt: number;
   groups: AgyGroupSnapshot[];
 }
+
+export type AgyUsageFetchResult =
+  | { ok: true; snapshot: AgyUsageSnapshot }
+  | { ok: false; error: string };
 
 function normalizeResetIso(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -165,22 +168,62 @@ function parseBucket(bucket: AgyBucketRaw): AgyBucketSnapshot | null {
   return null;
 }
 
-export function parseAgyUsageOutput(
+function truncateErrorText(text: string, maxLen = 180): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 3)}...`;
+}
+
+function extractResponseError(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  for (const key of ["error", "message", "response"]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return truncateErrorText(val);
+    }
+    if (val && typeof val === "object") {
+      const nestedMsg = (val as Record<string, unknown>).message;
+      if (typeof nestedMsg === "string" && nestedMsg.trim().length > 0) {
+        return truncateErrorText(nestedMsg);
+      }
+    }
+  }
+  return null;
+}
+
+export function parseAgyUsageResult(
   stdout: string,
   nowMs = Date.now(),
-): AgyUsageSnapshot | null {
+): AgyUsageFetchResult {
   const trimmed = stdout.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return { ok: false, error: "agy usage --json вернул пустой ответ" };
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(trimmed);
   } catch {
-    return null;
+    return { ok: false, error: "agy usage --json вернул некорректный JSON" };
   }
   const parsed = agyUsageResponseSchema.safeParse(raw);
-  if (!parsed.success) return null;
+  if (!parsed.success) {
+    const detail = extractResponseError(raw);
+    return {
+      ok: false,
+      error: detail
+        ? `agy usage --json не вернул квоты: ${detail}`
+        : "agy usage --json не вернул данные по квотам",
+    };
+  }
   if (parsed.data.status && parsed.data.status.toUpperCase() !== "SUCCESS") {
-    return null;
+    const detail = extractResponseError(raw);
+    return {
+      ok: false,
+      error: detail
+        ? `agy usage --json (${parsed.data.status}): ${detail}`
+        : `agy usage --json вернул статус ${parsed.data.status}`,
+    };
   }
 
   const byPool = new Map<PoolId, AgyGroupSnapshot>();
@@ -211,12 +254,28 @@ export function parseAgyUsageOutput(
   const groups = order
     .map((id) => byPool.get(id))
     .filter((g): g is AgyGroupSnapshot => g !== undefined);
-  if (groups.length === 0) return null;
+  if (groups.length === 0) {
+    return {
+      ok: false,
+      error: "agy usage --json не вернул данные ни по одному пулу квот",
+    };
+  }
 
   return {
-    fetchedAt: nowMs,
-    groups,
+    ok: true,
+    snapshot: {
+      fetchedAt: nowMs,
+      groups,
+    },
   };
+}
+
+export function parseAgyUsageOutput(
+  stdout: string,
+  nowMs = Date.now(),
+): AgyUsageSnapshot | null {
+  const result = parseAgyUsageResult(stdout, nowMs);
+  return result.ok ? result.snapshot : null;
 }
 
 function isExecutable(filePath: string): boolean {
@@ -250,11 +309,53 @@ export function resolveAgyBinary(
 }
 
 let cachedSnapshot: AgyUsageSnapshot | null = null;
-let inFlightFetch: Promise<AgyUsageSnapshot | null> | null = null;
+let inFlightFetch: Promise<AgyUsageFetchResult> | null = null;
 
-async function runAgyUsage(timeoutMs: number): Promise<AgyUsageSnapshot | null> {
+function formatExecError(error: unknown, timeoutMs: number): string {
+  if (error && typeof error === "object") {
+    const err = error as {
+      killed?: boolean;
+      signal?: string | null;
+      stderr?: string | Buffer;
+      stdout?: string | Buffer;
+      message?: string;
+      code?: string | number;
+    };
+    if (err.killed || err.signal === "SIGTERM") {
+      return `Таймаут agy usage --json (${Math.round(timeoutMs / 1000)}с)`;
+    }
+    const stderrText =
+      typeof err.stderr === "string"
+        ? err.stderr
+        : Buffer.isBuffer(err.stderr)
+          ? err.stderr.toString("utf8")
+          : "";
+    if (stderrText.trim().length > 0) {
+      return `Ошибка agy usage --json: ${truncateErrorText(stderrText)}`;
+    }
+    const stdoutText =
+      typeof err.stdout === "string"
+        ? err.stdout
+        : Buffer.isBuffer(err.stdout)
+          ? err.stdout.toString("utf8")
+          : "";
+    if (stdoutText.trim().length > 0) {
+      const parsedFromStdout = parseAgyUsageResult(stdoutText);
+      if (!parsedFromStdout.ok) return parsedFromStdout.error;
+    }
+    if (typeof err.message === "string" && err.message.trim().length > 0) {
+      return `Ошибка agy usage --json: ${truncateErrorText(err.message)}`;
+    }
+  }
+  return "Не удалось выполнить agy usage --json";
+}
+
+async function runAgyUsage(timeoutMs: number): Promise<AgyUsageFetchResult> {
   const bin = resolveAgyBinary();
-  if (!bin) return null;
+  if (!bin) {
+    cachedSnapshot = null;
+    return { ok: false, error: "Команда agy не найдена в PATH" };
+  }
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   try {
@@ -264,28 +365,27 @@ async function runAgyUsage(timeoutMs: number): Promise<AgyUsageSnapshot | null> 
       maxBuffer: 1024 * 1024,
       windowsHide: true,
     });
-    const parsed = parseAgyUsageOutput(stdout, Date.now());
-    if (parsed) {
-      cachedSnapshot = parsed;
+    const parsed = parseAgyUsageResult(stdout, Date.now());
+    if (parsed.ok) {
+      cachedSnapshot = parsed.snapshot;
       return parsed;
     }
-  } catch {
-    // Fall through to stale cache or local transcript fallback.
+    cachedSnapshot = null;
+    return parsed;
+  } catch (error) {
+    cachedSnapshot = null;
+    return { ok: false, error: formatExecError(error, timeoutMs) };
   }
-  if (cachedSnapshot && Date.now() - cachedSnapshot.fetchedAt < AGY_STALE_FALLBACK_MS) {
-    return cachedSnapshot;
-  }
-  return null;
 }
 
-export async function fetchAgyUsage(options?: {
+export async function fetchAgyUsageResult(options?: {
   force?: boolean;
   timeoutMs?: number;
-}): Promise<AgyUsageSnapshot | null> {
+}): Promise<AgyUsageFetchResult> {
   const now = Date.now();
   const force = options?.force === true;
   if (!force && cachedSnapshot && now - cachedSnapshot.fetchedAt < AGY_CACHE_TTL_MS) {
-    return cachedSnapshot;
+    return { ok: true, snapshot: cachedSnapshot };
   }
   if (inFlightFetch) {
     return inFlightFetch;
@@ -295,4 +395,12 @@ export async function fetchAgyUsage(options?: {
     inFlightFetch = null;
   });
   return inFlightFetch;
+}
+
+export async function fetchAgyUsage(options?: {
+  force?: boolean;
+  timeoutMs?: number;
+}): Promise<AgyUsageSnapshot | null> {
+  const result = await fetchAgyUsageResult(options);
+  return result.ok ? result.snapshot : null;
 }
